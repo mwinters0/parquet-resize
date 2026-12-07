@@ -1,0 +1,453 @@
+# `parquet-resize`: spec
+
+`parquet-resize` rewrites an ordered run of Parquet files (typically one hive partition) into
+files whose sizes fall within a range. It works **files first**:
+- a file already in the range, with the requested codec, is kept as is;
+- only the other files are rewritten, by copying their row groups byte for byte into new files;
+- data is decoded and re-encoded only when asked for: to change the codec, or to resize row
+  groups.
+
+The tool **never reorders rows**.
+
+It is a generic tool. Its first workload is the monthly coalesce of the datanommer Parquet
+pipeline, which is also its acceptance test, but nothing specific to datanommer (table names,
+columns, sizes, paths, dates) belongs in the code or its defaults. Datanommer facts below
+describe that workload and the cases it must handle.
+
+This file is the canonical spec. Measured facts, each with how to re-check it, are in
+`findings.md`.
+
+## Why it exists
+
+The datanommer pipeline coalesced each month's daily files with `pgdt sql` (DataFusion), one
+`COPY … TO <file>` per output file, at zstd(15). DataFusion's writer has limits this work kept
+running into:
+
+- Its parallel Parquet writer cuts row groups **by row count only**
+  (`datafusion/datasource-parquet/src/sink.rs`, `spawn_parquet_parallel_serialization_task`).
+  `format.max_row_group_bytes` exists, but only the serial writer honours it, and it counts
+  compressed bytes.
+- A row group's *uncompressed* bytes drive the writer's memory: an 8 GiB container ran out of
+  memory at ~2.9 GiB row groups. Datanommer has dense stretches (rows of 170 KB–3.3 MB, single
+  values up to ~450 MB), so a dense stretch needs far fewer rows per row group than the rest of
+  its month.
+- The workaround was to cut each dense stretch into a `COPY`, and so a file, of its own. That
+  produced small files: over the 2026-11-25 dump, 23 of 883 planned `messages` files were under
+  10 MiB and 78 under 100 MiB, against a 150 MiB target. 2022-07 had four in a row of 5.8, 2.2,
+  0.6 and 4.8 MiB.
+
+This tool depends on arrow-rs's `parquet` crate directly, not on DataFusion, and is not held to
+DataFusion's constraints. DataFusion matters here only as a **reader** of the outputs (see
+"Declared sort order").
+
+## Scope
+
+The tool:
+
+- reads the footers and page indexes of N input files, in the order given;
+- keeps the files that are already right, and plans where to cut the rest, at row-group
+  boundaries;
+- re-encodes row groups only for a codec change, or for row-group resizing when asked for;
+- writes the outputs, verifies them, and renames them into place, all or nothing;
+- reports what it did in a JSON manifest.
+
+The tool does not:
+
+- sort, filter or deduplicate rows. The output's rows are the inputs' rows in the same order: the
+  inputs in the order given, and each input's rows in their order;
+- delete, move or modify its inputs;
+- merge differing schemas, or widen types;
+- swap its outputs into the caller's dataset. The caller does that, along with any content
+  check of its own.
+
+## Interface
+
+```
+parquet-resize plan  [OPTIONS] INPUT…
+parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [--manifest PATH] INPUT…
+```
+
+- `INPUT…` are taken in the order given. The tool never reorders them, and never sorts them by
+  name.
+- `plan` reads footers only, and prints the manifest that `write` would produce without writing
+  anything. Sizes it cannot know before re-encoding are marked as estimated.
+- `write` writes every output, verifies it, and then renames all of them into place.
+- `--name` is a format string with one integer field for the 1-based output index, e.g.
+  `datanommer-messages-2022-07-data{:04}.parquet`. Outputs in index order are in data order.
+  Kept and rewritten outputs alike take their index.
+- The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
+  output, giving its name, row groups, bytes and seconds.
+
+### Options
+
+Sizes accept suffixes (`150MiB`). File sizes are **compressed** bytes (the file on disk).
+Row-group sizes are **uncompressed** bytes (`total_byte_size`), because that is what a reader's
+memory pays for.
+
+| Option | Meaning | Default |
+|---|---|---|
+| `--file-target B` | the output size the planner aims at | 256 MiB |
+| `--file-min B` / `--file-max B` | the range: a file inside it, with the requested codec, is kept | 128 MiB / 512 MiB |
+| `--compression CODEC` | output codec, e.g. `zstd(15)` | the inputs' codec, unchanged |
+| `--recompress always\|mismatch` | with `--compression`: re-encode every chunk, or only chunks whose codec differs | `always` |
+| `--row-group-target B` | turns on row-group resizing, aiming at B | off |
+| `--row-group-min B` / `--row-group-max B` | with resizing on: the bounds a row group is copied within | target / 4, target × 2 |
+| `--sort-column C…` | overrides the declared sort order | the inputs' `sorting_columns` |
+| `--bloom-fpp P` / `--bloom-ndv N` | override how recomputed bloom filters are sized | sized from the source filters |
+| `--memory-limit B` | overrides the discovered memory limit | discovered |
+| `--threads N` | overrides the discovered CPU quota | discovered |
+| `--staging-dir DIR` | where re-encoded row groups are staged | `--out-dir` |
+
+A Parquet file records its codec (`ZSTD`) but not the level (`findings.md`). So
+`--compression zstd(15)` with `--recompress always` re-encodes every chunk, and no input
+counts as having the requested codec, so no file is kept. `--recompress mismatch` declares the
+inputs' chunks with the same codec to be at the requested level already, which lets a re-run
+keep files and copy chunks. The datanommer pipeline passes `--file-target 150MiB --compression
+zstd(15)`, and adds `--recompress mismatch` on a re-run.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| 0 | every output written, verified and renamed into place (or no output, because every input was empty) |
+| 2 | usage error |
+| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption |
+| 4 | verification failed |
+| 5 | I/O error, or out of space |
+| 130 / 143 | interrupted (SIGINT / SIGTERM) |
+
+On any non-zero exit, no file of the run is left under a final name, and every temp and staging
+file is removed.
+
+## Inputs
+
+- **Order.** The inputs are one run, in the order given.
+- **Schemas** must be identical (`SchemaDescriptor` equality: the same columns, in the same
+  order, with the same types). Nested types (lists, structs, maps) are supported.
+- **File-level metadata** must agree across inputs: every key-value entry (including
+  `ARROW:schema`) and the column orders. Otherwise the run is refused.
+- **Encrypted inputs** are refused.
+- **Empty inputs.** A file may have zero row groups, or a row group may have zero rows. Such row
+  groups are skipped. If every input is empty, the tool writes nothing, reports zero outputs,
+  and exits 0.
+- **Local filesystem only.** Rename into place, fsync and hard links are filesystem guarantees.
+  An object store would need a different commit protocol.
+
+## Declared sort order
+
+The tool never sorts, but it keeps a declared sort order true.
+
+- **The order in force.** If every input row group declares the same `sorting_columns`, that
+  order is in force, and the output declares it too. `--sort-column C…` overrides it. If the
+  inputs declare none, and no `--sort-column` is given, no order is in force, and any row-group
+  boundary may be cut.
+- **The cut rule.** With an order in force, a cut may fall between consecutive row groups *a*
+  and *b* (possibly in different inputs) only if the **first** sort column strictly increases:
+  `max(first column of a) < min(first column of b)`.
+  - Why: DataFusion keeps a table's declared order across files only if each file's tuple of
+    per-column minimums and maximums over the sort columns is in order from file to file
+    (`findings.md`). Otherwise it silently adds a sort of the whole dataset when reading.
+  - The check uses whole-file statistics. When the first column ties at a boundary, the other
+    sort columns' minimums and maximums over both whole files decide it. A strict increase of
+    the first column is sufficient on its own, and depends only on the two row groups at the
+    boundary.
+  - Ties inside a run are normal: writers like DataFusion's cut row groups by count, and values
+    repeat.
+- **Checks**, with an order in force:
+  - every non-empty row group has statistics on the sort columns;
+  - the sort columns contain no nulls (DataFusion's check ignores nulls, so a file with them
+    could claim an order it does not have). The error suggests running without an order;
+  - row groups are in order within and across inputs: `max(first column of a) <=
+    min(first column of b)`, so ties are allowed.
+
+  Any failure refuses the run.
+
+## Planning
+
+Planning reads footers only, and is **deterministic**: the same inputs and options give the
+same plan and byte-identical outputs. Callers compare file sizes across reruns.
+
+1. **Kept files.** An input is kept, unchanged, if all of these hold:
+   - its size is within `[--file-min, --file-max]`;
+   - it has the requested codec (see "Options");
+   - with row-group resizing on, all its row groups are within the row-group bounds;
+   - with an order in force, the boundaries before and after it are eligible cuts.
+
+   Otherwise it is out of range.
+2. **Runs.** Kept files are fixed. Each maximal run of consecutive out-of-range inputs is
+   planned on its own: its units are its row groups in order (re-encoded ones by their
+   estimated size), each sized by the sum of its chunks' `total_compressed_size`.
+3. **The objective.** Within a run, choose cuts among eligible boundaries that minimise
+   Σ (size / `--file-target` − 1)² over the run's outputs. Ties go to fewer files. It is a 1-D
+   dynamic program over boundaries: O(B²) is fine for B in the thousands, and a window of a few
+   targets either side keeps it linear. This rule:
+   - picks the file count by itself;
+   - absorbs a row group larger than the target together with its small neighbours, instead of
+     stranding them. With row groups of 10, 202 and 10 MiB and a target of 150, it writes one
+     222 MiB file, not 10 + 212;
+   - writes one file when the run's total is small.
+4. **The floor.** No output is smaller than `--file-min` unless the whole input is. A run that
+   can't reach `--file-min` by itself (e.g. kept 150 | 5 + 2 | kept 150) is merged into its
+   smaller kept neighbour. That neighbour is then rewritten, by byte copy. If the DP can't meet
+   the floor within a run, because eligible boundaries are too sparse, the small output is
+   merged into its smaller neighbour in the same way.
+5. **Sizes.** Plan with chunk bytes, and report actual bytes. The footer and page index come on
+   top, about 70 KB for a 35-row-group file. A single row group larger than `--file-max` makes
+   an output over the range. That is reported as a warning, not refused.
+
+## Re-encoding
+
+Row groups are copied byte for byte unless one of two things requires re-encoding them.
+
+- **A codec change.** `--compression` with `--recompress always`, or with `mismatch` where a
+  chunk's codec differs. Each affected row group is re-encoded one to one: the row-group
+  boundaries stay where they are.
+- **Row-group resizing**, on only when `--row-group-target` is given. A row group is copied
+  only if its uncompressed size is within `[--row-group-min, --row-group-max]`, and it carries
+  the metadata the output requires. Each run of consecutive row groups that fail is decoded
+  together, and re-encoded into row groups aiming at the target. That **splits** large row
+  groups and **merges** small ones.
+  - With an order in force, new row-group boundaries are placed only where the first sort
+    column strictly increases.
+  - A row group over the maximum that holds a single row cannot be split. It is copied, and
+    reported as a warning.
+
+Whatever the reason, a row group is re-encoded whole. No row group mixes copied and re-encoded
+chunks, even though arrow-rs allows it.
+
+**Two passes.**
+- **Pass 1** (normalize) re-encodes into staging files in `--staging-dir`, and leaves copied row
+  groups where they are.
+- **Pass 2** (assemble) writes every output by byte copy, from an input or from staging. The
+  planner's dynamic program then runs over exact sizes.
+
+Re-encoded bytes are written twice and read once more. That is accepted, because decoding and
+compressing are expected to cost far more. Each staging file is deleted as soon as pass 2 has
+copied its last row group.
+
+**Settings mirror the inputs.** Each column's writer settings are inferred from its input
+metadata: dictionary or not, encodings such as `DELTA_BYTE_ARRAY`, statistics level, page
+index, writer version. Copied and re-encoded row groups then look alike. Tuning beyond the
+inputs (other encodings, page sizes) is later work, to be driven by measurements.
+
+## Metadata
+
+The tool never invents a feature the inputs didn't have, and never silently drops one they
+did.
+
+- **Per chunk** (statistics, page index, bloom filter, size statistics), each output chunk
+  carries its source's features:
+  - A byte-copied chunk takes them verbatim. `append_column` shifts the offsets.
+  - A chunk re-encoded one to one (a codec change) has the same values. Its bloom filter is
+    copied as is, and the writer rebuilds its statistics and page index.
+  - A resized chunk gets a feature only if **all** of its source chunks had it, and it is
+    computed fresh. A bloom filter is built from the values as they are written. It is sized
+    from the sum of the source filters' bytes, or for a split in proportion to rows, capped at
+    Parquet's 128 MiB maximum, so the bits per value stay about the inputs'.
+    `--bloom-fpp`/`--bloom-ndv` override that sizing.
+  - Mixed inputs, where some chunks of a column have a feature and others don't, give mixed
+    outputs. That is valid Parquet.
+- **Per row group:** `sorting_columns` is the order in force (see "Declared sort order"). Set
+  it through `WriterProperties::set_sorting_columns`: arrow-rs stamps the properties' value on
+  every row group it closes, so default properties would erase it.
+- **Per file:**
+  - key-value metadata is copied verbatim. `ARROW:schema` matters most: without it, Arrow
+    readers fall back to default types, e.g. `Utf8` for `string_view`;
+  - the column orders are copied;
+  - the writer version is `PARQUET_2_0` if the inputs' is;
+  - `path_in_schema` is still written (arrow-rs's default; some readers require it);
+  - `created_by` names this tool and its version, and the inputs' `created_by` is recorded in
+    a key-value entry.
+
+## Memory and threads
+
+Production for the first workload is an 8 GiB container on a node with an HDD.
+
+- **Limits.** The tool reads its memory limit from the cgroup (v2, then v1) or
+  `/proc/meminfo`, and its CPU quota from the cgroup. Both are ported from pgdt's discovery code
+  into this repo, and are tested against fixture directory trees in the same way.
+  `--memory-limit` and `--threads` override them. A budget is derived from the memory limit.
+- **Copying** (pass 2, kept files) streams through a fixed buffer, and never holds a chunk or a
+  page.
+- **Decoding** reads one page whole, and nothing avoids that. A page costs about 2–3 × its
+  uncompressed size: the compressed bytes, the decompressed bytes, and the Arrow array
+  (`findings.md`). Before writing anything, the tool refuses the run if the largest page to be
+  decoded, × 3, exceeds the budget. The largest page comes from the page index, or from the
+  column's uncompressed size when a column has one page. Decode batches are sized in bytes,
+  with rows per batch derived from each row group's uncompressed size per row.
+- **Encoding** uses a spilling `PageStore` in `--staging-dir`, so the writer doesn't hold a row
+  group's pages in memory (`findings.md`).
+- **Threads.** Within a re-encoded row group, columns are encoded in parallel (the public
+  `ArrowColumnWriter` API). The count is the CPU quota, lowered if the budget can't cover that
+  many encoders. Decoding, all I/O, and pass 2 run on one thread. Row groups and files are
+  therefore written in order, and the disk sees sequential I/O. Overlapping the decode of one
+  row group with the encode of the previous one is left to measurement.
+- **Footers** are small: 1.7 MB for a month of 879 row groups (`findings.md`). Planning keeps
+  only what it needs per row group (sizes and sort-column statistics). Each input's full footer
+  and page index is read again when that input is copied. Keep at most one input open at a
+  time; months have up to ~115 inputs.
+- **Free space.** At the start, the tool estimates the space it needs (outputs not kept, plus
+  staging) and refuses if `--out-dir` or `--staging-dir` falls short.
+
+## Writing
+
+Pass 2 builds each output with `SerializedRowGroupWriter::append_column(reader,
+ColumnCloseResult)`. It streams a chunk's bytes from `reader.get_read(offset)` through
+`io::copy`, rewrites the dictionary and data page offsets, and shifts the offset index's page
+locations (`file/writer.rs`). arrow-rs's `parquet-concat` (`src/bin/parquet-concat.rs`) builds
+the `ColumnCloseResult` from a source footer, with its column index, offset index and bloom
+filter. It is the starting point, but it writes with default `WriterProperties`, which loses the
+metadata above. Read footers with `PageIndexPolicy::Required` when the inputs have a page index.
+
+**Files on disk.**
+- Refuse to start if any final name already exists in `--out-dir`.
+- Each rewritten output is written through a `BufWriter` to a temp name (`.<name>.tmp`), then
+  fsynced.
+- Each kept file is **hard-linked** to a temp name in `--out-dir`. Across filesystems, the
+  fallback is a reflink copy, then a byte copy. The input is never moved or modified.
+- When every output has been written and verified, each is renamed to its final name, and the
+  directory is fsynced. Renaming is all or nothing: until the last output is verified, none has
+  a final name.
+- On an error or a signal, the tool stops at the next chunk boundary, removes every temp and
+  staging file, and exits with the codes above.
+
+## Verifying
+
+Every output byte is checked against either its source bytes or its source values, before
+anything is renamed.
+
+- **Copied chunks.** Hash every chunk's bytes (xxh3, streaming) while copying. Then reopen the
+  output, parse its footer and page index, and re-hash each chunk at the offsets the new footer
+  gives. Every hash must match its source. This catches offset bugs, the most likely way for
+  this tool to corrupt data.
+- **Re-encoded data.** Pass 1 computes an order-sensitive hash of the decoded values (Arrow
+  arrays: values and nulls, not bytes) of each input run as it decodes it. It then decodes the
+  staging file and hashes it the same way. The two must match. Pass 2's copies from staging are
+  then covered by chunk hashes.
+- **Kept files.** A hard link or reflink is the same bytes. A byte-copy fallback is hashed like
+  any copy.
+- **Per output:**
+  - rows equal the sum of the source row groups' rows, and the row-group count matches;
+  - a copied row group's `num_rows`, `total_byte_size` and per-column statistics equal its
+    source's;
+  - where a page index is present, it parses, and the offset index's first page offset equals
+    the chunk's dictionary or data offset.
+- **Across outputs**, with an order in force: the max of the first sort column in file k <
+  its min in file k+1.
+
+## Manifest
+
+JSON. `plan` and `write` print the same shape. `plan` marks every size it estimated.
+
+```json
+{
+  "settings": {
+    "file_target": 157286400, "file_min": 134217728, "file_max": 536870912,
+    "compression": "zstd(15)", "recompress": "always", "row_group_resizing": null,
+    "sort_columns": ["timestamp", "id"],
+    "memory_limit": 8589934592, "memory_limit_source": "cgroup v2", "memory_budget": 0,
+    "threads": 8
+  },
+  "inputs": [{"path": "…", "bytes": 0, "rows": 0, "row_groups": 0, "kept": false}],
+  "outputs": [{
+    "name": "datanommer-messages-2022-07-data0001.parquet",
+    "how": "rewritten",
+    "bytes": 0,
+    "estimated": false,
+    "rows": 0,
+    "row_groups": 0,
+    "max_row_group_uncompressed": 0,
+    "max_page_uncompressed": 0,
+    "sort_min": "2022-07-01T00:00:03.123456",
+    "sort_max": "…",
+    "sources": [{"input": 0, "row_groups": [0, 1], "mode": "copied"},
+                {"input": 1, "row_groups": [0], "mode": "reencoded", "staging": "…"}]
+  }],
+  "warnings": [{"kind": "row_group_over_max", "input": 3, "row_group": 7, "detail": "…"}]
+}
+```
+
+- `how` is `rewritten`, or, for a kept file, `hardlink`, `reflink` or `copy`.
+- `sort_min`/`sort_max` cover the first sort column, from row-group statistics, and are present
+  only with an order in force. Values render by their logical type: integers as integers,
+  timestamps as ISO-8601 at their unit's precision (with no zone unless `isAdjustedToUTC`),
+  strings as strings.
+- `warnings` cover outputs over `--file-max` because of a single row group, and row groups over
+  `--row-group-max` that hold a single row.
+
+## The datanommer workload: things that will bite
+
+1. **Giant values.** Single values reach ~450 MB (2022-07-22) and 278 MB (2025-05-14), and rows
+   reach 3.3 MB (2026-10). A value is one page, so pages are hundreds of MB. One row group can
+   be 202 MiB compressed (2025-05-14, 3,224 rows). Copying must stream. Decoding must budget for
+   a whole page (see "Memory and threads").
+2. **Compressibility varies ~1000×.** A dense stretch's row group can be 2.4 GiB uncompressed
+   and a few MiB compressed. Size files by compressed bytes only, and size row groups by
+   uncompressed bytes only.
+3. **Row groups of every size.** Dense segments have as few as 79 rows per row group
+   (2026-10-03), so a 150 MiB file may hold hundreds or thousands of row groups. The footer and
+   page index grow with them. Planning and verification stay linear in the row-group count, and
+   footer bytes count in reported sizes.
+4. **Row groups larger than the target** exist. Without resizing they can't be split, and they
+   must neither fail the run nor strand small files (see "The objective").
+5. **Equal sort values at row-group boundaries** are common. Never cut there.
+6. **Association tables** (`users_messages`, `packages_messages`) have three `int32`/`timestamp`
+   columns, and a month is one row group of up to ~4 M rows, a few MiB. They are usually one
+   input and one output.
+7. **Two machines.** Development is on an SSD with 24 cores. Production is a cluster node with
+   an HDD and an 8 GiB pod.
+
+## Building and shipping
+
+- Every tool is pinned exactly in `mise.toml`, including Rust with its components. There is no
+  `rust-toolchain.toml`.
+- The release links **glibc** dynamically, as pgdt's does. There is no musl build. It is built
+  inside a Debian image pinned by digest, so its glibc version is fixed. The release binary needs
+  a glibc at least that new. The container image brings its own.
+- mimalloc is the global allocator, as in pgdt. glibc's per-thread arenas can hold freed memory
+  the budget doesn't see, and column-parallel encoding allocates from many threads.
+- The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. GitHub Actions runs
+  `fmt`, `clippy` and `nextest` on every push.
+- A tag `v*` builds the `x86_64-unknown-linux-gnu` binary in the pinned image, and attaches it,
+  with a checksum, to a GitHub release (for `mise`'s `github:` backend). It also builds a
+  `gcr.io/distroless/cc` image (which includes glibc) holding only the binary, pushed to
+  `ghcr.io/mwinters0/parquet-resize:<version>`, which callers pin by digest. x86-64 only for now.
+
+## Testing
+
+1. **Rust unit and property tests.** Fixtures are built in the tests with the `parquet` crate:
+   chosen row-group sizes, `sorting_columns`, a `string_view` `ARROW:schema`, ties at
+   boundaries, nested types, empty row groups, nulls, bloom filters, and giant values scaled
+   down. Property tests (`proptest`) cover the planner and the value-hash round trip. There are
+   no committed binary fixtures and no Python.
+2. **Failure cases**, in Rust: out-of-order inputs, a schema mismatch, a missing statistic,
+   nulls in a sort column, an existing output name, an interrupted run, and a full disk (a small
+   tmpfs, gated because it needs a mount). Each must exit with its code and leave no file under
+   a final name.
+3. **Acceptance on real data.** A `uv` script (PEP 723: pyarrow, duckdb) runs the tool inside a
+   memory-limited container, through this repo's own wrapper, a reduced copy of the pipeline's.
+   It runs over a reflink copy of the pipeline's daily export, never its live output or the
+   reference export (paths in `CLAUDE.local.md`). It is run by hand or as a `mise` task, never
+   in CI.
+
+   | Month | What it exercises |
+   |---|---|
+   | `messages` 2022-07 | 450 MB values; small files in a row |
+   | `messages` 2022-09 | a dense hour, ~6 GiB uncompressed |
+   | `messages` 2026-10 | 79 rows per row group in a dense stretch |
+   | `messages` 2025-05 | a 202 MiB single row group |
+   | `messages` 2014-06 | a small month |
+   | `users_messages` 2026-09 | three columns, one row group |
+
+   - Each month runs from its **daily files** with `--file-target 150MiB --compression
+     zstd(15)`. 2022-07 and 2026-10 also run from the current coalesced output with
+     `--recompress mismatch`, to exercise keeping files and copying.
+   - For each run: the tool's own verification passes, and the pipeline's checks pass (columns
+     against its expected schema, rows, order across files, and an equal row-multiset hash
+     against the inputs).
+   - Every output is read with pgdt (`CREATE EXTERNAL TABLE … WITH ORDER`; an `EXPLAIN` of an
+     ordered scan shows **no `SortExec`**), with DuckDB, and with pyarrow. pyarrow shows
+     `string_view` columns, `sorting_columns` on every row group, and a column and offset index
+     on every chunk.
+   - Wall time, peak memory and total output size are recorded in `findings.md`, next to the
+     pgdt coalesce's for the same months.

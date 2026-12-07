@@ -1,0 +1,92 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+`parquet-resize`: a **generic** Rust CLI that rewrites an ordered run of Parquet files (one hive
+partition, e.g. a month of a table) into files within a size range. It works **files first**:
+- a file already in range, with the requested codec, is kept (hard-linked into the output);
+- the other files are rewritten by copying their row groups byte for byte;
+- data is decoded and re-encoded only for a codec change, or for row-group resizing when asked
+  for.
+
+The tool **never reorders rows**. Its first workload is the datanommer pipeline's monthly
+coalesce, but nothing specific to datanommer (table names, columns, sizes, paths, dates)
+belongs in the code or its defaults. It depends on arrow-rs's `parquet` crate, not on
+DataFusion.
+
+**`docs/spec.md` is the spec**, and `docs/findings.md` holds measured facts with how to re-check
+each. Read the relevant spec section before changing behaviour. When a decision changes, edit
+the spec in place.
+
+## Commands
+
+Tools come from `mise` (`mise.toml`, every version pinned).
+Add a tool there rather than installing it any other way.
+
+```sh
+cargo build [--release]
+cargo nextest run [<filter>]                 # the test runner
+cargo nextest run --test <target> <filter>
+cargo fmt && cargo clippy --all-targets
+```
+
+The release is a glibc binary built in a pinned Debian image, plus a `distroless/cc` image
+(`docs/spec.md`, "Building and shipping").
+
+## Architecture
+
+The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.rs`:
+
+1. **`footers`**: read every input's footer and page index, and refuse what can't be handled
+   (schema or file-metadata mismatch, encryption, and, with a declared sort order, missing
+   statistics, nulls, or inputs out of order).
+2. **`plan`**: keep each input already in the size range with the requested codec. Run a 1-D DP
+   over each run of the other inputs' row groups, minimising Σ(size/target − 1)², cutting only
+   at eligible boundaries (with a sort order in force, only where the first sort column strictly
+   increases). Apply the `--file-min` floor. Planning is deterministic. `plan` stops here and
+   prints the manifest.
+3. **`normalize`** (pass 1, only when needed): re-encode row groups for a codec change, or
+   resize them when `--row-group-target` is given, into staging files. Column settings mirror
+   the inputs, and the order-sensitive value hash is checked against the staging file.
+4. **`assemble`** (pass 2): write each output by `SerializedRowGroupWriter::append_column`
+   (byte copy, offsets rewritten), starting from arrow-rs's `parquet-concat`, but with
+   `WriterProperties` that carry the inputs' metadata over (the spec's "Metadata" section).
+5. **`verify`**: re-hash every chunk at the new footer's offsets, check counts, statistics and
+   page indexes, and check the order across outputs. Then every output is renamed into place,
+   all or nothing.
+6. **`limits`**: the memory limit and CPU quota from the cgroup and `/proc/meminfo`, ported
+   from pgdt.
+
+## Invariants that shape every change
+
+- **Inputs are never touched**: no delete, move or modify. Kept files are hard links (falling
+  back to a reflink copy, then a byte copy).
+- **Row order is the inputs'.** Never reorder or name-sort `INPUT…`, and never reorder rows.
+- **All or nothing.** Nothing gets a final name until every output is verified. On any error
+  or signal, remove every temp and staging file and exit with the spec's exit code. Refuse to
+  start if a final name exists.
+- **Memory stays within the budget derived from the discovered limit.** Copying streams through
+  a fixed buffer and never holds a chunk. Decoding holds one page whole, so a page the budget
+  can't hold is refused up front. The writer spills pages to staging. Values reach ~450 MB and
+  row groups GiBs uncompressed. Production is an 8 GiB pod.
+- **Sequential I/O.** Production storage is an HDD. Read inputs in order, write outputs in
+  order, and keep at most one input open at a time. The only parallelism is column encoding
+  within one row group.
+- **Linear in the row-group count.** A month can have thousands of row groups.
+- **Size files by compressed bytes, row groups by uncompressed bytes.**
+- stdout carries the manifest only. Progress goes to stderr, one line per output.
+
+## Testing against real data
+
+Acceptance runs use a **reflink copy** of the pipeline's daily export, never its live output or
+the reference export. They run inside a memory-limited container (8 GiB, 8 CPUs), not as bare
+processes. `CLAUDE.local.md` names this machine's paths. Local paths go there and nowhere else.
+
+## Standing rules
+
+- **The repo stands alone.** Copy what is needed from the pipeline or from other projects (e.g.
+  limit discovery from pgdt); never import from or point code at a sibling checkout.
+- Docs and comments describe what _is_, not what was.
+- Commit finished work to `main`. Push only when asked.

@@ -1,0 +1,22 @@
+[package]
+name = "parquet-resize"
+version = "0.1.0"
+edition = "2024"
+description = "Rewrite an ordered run of Parquet files into files of a target size, copying row groups byte for byte where it can"
+license = "Apache-2.0"
+repository = "https://github.com/mwinters0/parquet-resize"
+publish = false
+
+[dependencies]
+clap = { version = "4.6.10", features = ["derive"] }
+mimalloc = "0.1.52"
+# Every codec, so any input can be read. `flate2-zlib-rs` picks a pure-Rust zlib, so no C zlib is
+# needed.
+parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "lz4", "flate2", "flate2-zlib-rs", "brotli"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1

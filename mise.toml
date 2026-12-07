@@ -1,0 +1,7 @@
+[tools]
+# Every tool is pinned exactly (docs/spec.md, "Building and shipping"); there is no
+# rust-toolchain.toml.
+rust = { version = "1.100.1", components = "clippy,rustfmt", profile = "minimal" }
+"aqua:nextest-rs/nextest/cargo-nextest" = "0.9.146"
+# The acceptance script (PEP 723 dependencies, run contained).
+uv = "0.12.17"
