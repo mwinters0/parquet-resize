@@ -63,7 +63,7 @@ The tool does not:
 ## Interface
 
 ```
-parquet-resize plan  [OPTIONS] INPUT…
+parquet-resize plan  [OPTIONS] [--name FORMAT] INPUT…
 parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [--manifest PATH] INPUT…
 ```
 
@@ -72,27 +72,32 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
 - `plan` reads footers only, and prints the manifest that `write` would produce without writing
   anything. Sizes it cannot know before re-encoding are marked as estimated.
 - `write` writes every output, verifies it, and then renames all of them into place.
-- `--name` is a format string with one integer field for the 1-based output index, e.g.
-  `datanommer-messages-2022-07-data{:04}.parquet`. Outputs in index order are in data order.
-  Kept and rewritten outputs alike take their index.
+- `--name` is a format string with exactly one integer field for the 1-based output index,
+  `{}` or `{:0N}` (zero-padded to width N), e.g. `datanommer-messages-2022-07-data{:04}.parquet`.
+  `{{` and `}}` are literal braces, and a name can't contain `/`. Outputs in index order are in
+  data order. Kept and rewritten outputs alike take their index. `plan` takes `--name` too, to
+  name the outputs in its manifest.
 - The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
   output, giving its name, row groups, bytes and seconds.
 
 ### Options
 
-Sizes accept suffixes (`150MiB`). File sizes are **compressed** bytes (the file on disk).
+Sizes are whole numbers of bytes with an optional unit, without regard to case: `B`, binary
+`KiB`/`MiB`/`GiB`/`TiB`, or decimal `KB`/`MB`/`GB`/`TB` (`150MiB`). File sizes are
+**compressed** bytes (the file on disk).
 Row-group sizes are **uncompressed** bytes (`total_byte_size`), because that is what a reader's
 memory pays for.
 
 | Option | Meaning | Default |
 |---|---|---|
 | `--file-target B` | the output size the planner aims at | 256 MiB |
-| `--file-min B` / `--file-max B` | the range: a file inside it, with the requested codec, is kept | 128 MiB / 512 MiB |
-| `--compression CODEC` | output codec, e.g. `zstd(15)` | the inputs' codec, unchanged |
+| `--file-min B` / `--file-max B` | the range: a file inside it, with the requested codec, is kept | target / 2, target × 2 (128 MiB / 512 MiB at the default target) |
+| `--compression CODEC` | output codec: `zstd(L)`, `gzip(L)`, `brotli(L)`, `snappy`, `lz4_raw` or `uncompressed` | the inputs' codec, unchanged |
 | `--recompress always\|mismatch` | with `--compression`: re-encode every chunk, or only chunks whose codec differs | `always` |
 | `--row-group-target B` | turns on row-group resizing, aiming at B | off |
 | `--row-group-min B` / `--row-group-max B` | with resizing on: the bounds a row group is copied within | target / 4, target × 2 |
-| `--sort-column C…` | overrides the declared sort order | the inputs' `sorting_columns` |
+| `--sort-column C…` | overrides the declared sort order: leaf columns by dotted path, each optionally suffixed `:desc`, comma-separated or repeated | the inputs' `sorting_columns` |
+| `--no-sort-order` | keeps no sort order, whatever the inputs declare | off |
 | `--bloom-fpp P` / `--bloom-ndv N` | override how recomputed bloom filters are sized | sized from the source filters |
 | `--memory-limit B` | overrides the discovered memory limit | discovered |
 | `--threads N` | overrides the discovered CPU quota | discovered |
@@ -105,13 +110,20 @@ inputs' chunks with the same codec to be at the requested level already, which l
 keep files and copy chunks. The datanommer pipeline passes `--file-target 150MiB --compression
 zstd(15)`, and adds `--recompress mismatch` on a re-run.
 
+A codec with levels needs its level, since a file does not record it. `lzo` can't be written,
+and Parquet's deprecated Hadoop-framed `lz4` is refused in favour of `lz4_raw`.
+
+The ranges must satisfy `0 < min <= target <= max`, or it is a usage error. `--recompress`
+needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
+`--sort-column` and `--no-sort-order` exclude each other.
+
 ### Exit codes
 
 | Code | Meaning |
 |---|---|
 | 0 | every output written, verified and renamed into place (or no output, because every input was empty) |
 | 2 | usage error |
-| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption |
+| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet |
 | 4 | verification failed |
 | 5 | I/O error, or out of space |
 | 130 / 143 | interrupted (SIGINT / SIGTERM) |
@@ -125,11 +137,15 @@ file is removed.
 - **Schemas** must be identical (`SchemaDescriptor` equality: the same columns, in the same
   order, with the same types). Nested types (lists, structs, maps) are supported.
 - **File-level metadata** must agree across inputs: every key-value entry (including
-  `ARROW:schema`) and the column orders. Otherwise the run is refused.
-- **Encrypted inputs** are refused.
+  `ARROW:schema`) and the column orders. Otherwise the run is refused. Key-value entries
+  compare as a set: their order may differ, and the outputs take the first input's.
+- **Encrypted inputs** are refused: an encrypted footer (`PARE` magic), and plaintext-footer
+  mode, which the footer shows by an `encryption_algorithm` or encrypted column metadata.
+- **The same file twice** (by device and inode, so also through a hard link or symlink) is
+  refused: its rows would be written twice.
 - **Empty inputs.** A file may have zero row groups, or a row group may have zero rows. Such row
-  groups are skipped. If every input is empty, the tool writes nothing, reports zero outputs,
-  and exits 0.
+  groups are skipped. An empty file must still match the others' schema and metadata. If every
+  input is empty, the tool writes nothing, reports zero outputs, and exits 0.
 - **Local filesystem only.** Rename into place, fsync and hard links are filesystem guarantees.
   An object store would need a different commit protocol.
 
@@ -137,10 +153,17 @@ file is removed.
 
 The tool never sorts, but it keeps a declared sort order true.
 
-- **The order in force.** If every input row group declares the same `sorting_columns`, that
-  order is in force, and the output declares it too. `--sort-column C…` overrides it. If the
-  inputs declare none, and no `--sort-column` is given, no order is in force, and any row-group
-  boundary may be cut.
+- **The order in force.** If every non-empty input row group declares the same
+  `sorting_columns`, that order is in force, and the output declares it too. `--sort-column C…`
+  overrides it (with nulls first exactly for descending columns), and `--no-sort-order` sets no
+  order. If the inputs declare none, and no `--sort-column` is given, no order is in force, and
+  any row-group boundary may be cut.
+  - If non-empty row groups disagree (different `sorting_columns`, or some declaring one and
+    some none), the run is refused, and the error asks for `--sort-column` or
+    `--no-sort-order`. Choosing one of the declarations, or dropping the order silently, could
+    keep an order the data doesn't have or lose one it does.
+  - A `--sort-column` that is not a leaf column, is inside a repeated field, or has no order
+    its statistics compare in, is a usage error. A declared column like that refuses the run.
 - **The cut rule.** With an order in force, a cut may fall between consecutive row groups *a*
   and *b* (possibly in different inputs) only if the **first** sort column strictly increases:
   `max(first column of a) < min(first column of b)`.
@@ -153,10 +176,28 @@ The tool never sorts, but it keeps a declared sort order true.
     boundary.
   - Ties inside a run are normal: writers like DataFusion's cut row groups by count, and values
     repeat.
+  - Empty row groups have no statistics. The rule and the checks apply between consecutive
+    non-empty row groups.
+- **Comparing statistics.** Minimums and maximums compare in the column's sort order: signed or
+  unsigned integers by the logical type, byte arrays as unsigned bytes, byte-array decimals as
+  signed big-endian integers, INT96 by (day, nanosecond). A `descending` column compares in its
+  declared direction: "max of *a*" and "min of *b*" above become the value *a* ends at and the
+  value *b* starts at, i.e. `min(a) > max(b)` for a strict decrease.
+  - Legacy statistics are in a signed order, which is the column's own only for booleans,
+    signed integers and floats. For any other type, a sort column in files without column
+    orders has no order its statistics compare in (see above), and a row group with only the
+    deprecated `min`/`max` fields counts as missing statistics.
+  - Truncated (inexact) bounds are used as they are. A truncated minimum is below the true one,
+    a truncated maximum above, so they can only make a boundary ineligible, or refuse inputs
+    that tie within the truncated prefix, never accept a cut or an order the data breaks. The
+    error says when inexact statistics may be the cause.
+  - Floats compare numerically, so `-0.0` equals `+0.0`, and a boundary between them is a tie.
+    A NaN bound, or a NaN count above zero, is refused like a null.
 - **Checks**, with an order in force:
   - every non-empty row group has statistics on the sort columns;
   - the sort columns contain no nulls (DataFusion's check ignores nulls, so a file with them
-    could claim an order it does not have). The error suggests running without an order;
+    could claim an order it does not have), checked by the null count, which a nullable column
+    must therefore have. The error suggests `--no-sort-order`;
   - row groups are in order within and across inputs: `max(first column of a) <=
     min(first column of b)`, so ties are allowed.
 
@@ -254,7 +295,7 @@ did.
   - key-value metadata is copied verbatim. `ARROW:schema` matters most: without it, Arrow
     readers fall back to default types, e.g. `Utf8` for `string_view`;
   - the column orders are copied;
-  - the writer version is `PARQUET_2_0` if the inputs' is;
+  - the writer version is `PARQUET_2_0` if every input's is;
   - `path_in_schema` is still written (arrow-rs's default; some readers require it);
   - `created_by` names this tool and its version, and the inputs' `created_by` is recorded in
     a key-value entry.
@@ -370,8 +411,12 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
 - `how` is `rewritten`, or, for a kept file, `hardlink`, `reflink` or `copy`.
 - `sort_min`/`sort_max` cover the first sort column, from row-group statistics, and are present
   only with an order in force. Values render by their logical type: integers as integers,
-  timestamps as ISO-8601 at their unit's precision (with no zone unless `isAdjustedToUTC`),
-  strings as strings.
+  timestamps as ISO-8601 at their unit's precision (with no zone unless `isAdjustedToUTC`,
+  then `Z`), strings as strings. Dates render as `YYYY-MM-DD`, times as `HH:MM:SS` with the
+  unit's fraction, decimals as decimal strings at their scale, UUIDs in their usual form, other
+  binary as `0x` hex, floats as JSON numbers, booleans as JSON booleans. Legacy
+  `TIMESTAMP_*`/`TIME_*` converted types are UTC-adjusted, and INT96 renders as a timestamp in
+  nanoseconds.
 - `warnings` cover outputs over `--file-max` because of a single row group, and row groups over
   `--row-group-max` that hold a single row.
 

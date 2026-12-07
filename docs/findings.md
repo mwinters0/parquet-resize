@@ -92,6 +92,36 @@ Source: the crates.io copy of `parquet-59.2.0` in the local cargo registry.
   `ColumnPath`: encoding, compression, dictionary, page-size limits, statistics level, and bloom
   filters (`file/properties.rs:1190-1318`).
 
+## arrow-rs `parquet` 60.2.0: footers and statistics
+
+Source: the crates.io copy of `parquet-60.2.0` in the local cargo registry.
+
+- **Encryption fields are skipped without the `encryption` feature.** The footer parser reads
+  `FileMetaData.encryption_algorithm` (field 8) and `footer_signing_key_metadata` (field 9), and
+  `ColumnChunk.crypto_metadata` (8) and `encrypted_column_metadata` (9), only under
+  `#[cfg(feature = "encryption")]`; otherwise they fall into `prot.skip`
+  (`src/file/metadata/thrift/mod.rs`, `file_metadata_and_row_groups_from_bytes` and
+  `read_column_chunk`). A plaintext-footer encrypted file therefore parses as if it weren't encrypted, and
+  `ColumnChunkMetaData::crypto_metadata` doesn't exist. The tool scans the footer bytes for
+  those fields itself (`src/footers/encryption.rs`). The Thrift protocol module is `pub(crate)`.
+- **No sort-order filtering of statistics.** The reader returns min/max whatever the column
+  order (`src/file/statistics.rs`, `from_thrift_page_stats`); judging them is the caller's job.
+  `ColumnOrder::UNDEFINED.sort_order()` is `SIGNED` (`src/basic.rs`). `min_is_exact` and
+  `max_is_exact` are `false` when the writer didn't set the flags.
+- **`Compression: FromStr` panics on `zstd(`**: `split_compression_string` slices
+  `level_str[..len - 1]` without checking the closing parenthesis (`src/basic.rs`), and accepts
+  `zstd(15` as level 1. The tool parses codecs itself.
+- **`ArrowWriter::write` skips empty batches and cuts row groups by its own limits.** Test
+  fixtures write row group by row group through `ArrowWriter::into_serialized_writer` and
+  `ArrowRowGroupWriterFactory::create_column_writers`, which also writes empty row groups
+  (`src/arrow/arrow_writer/mod.rs`).
+- **The page index** is reached through `ParquetMetaData::page_index()`, a
+  `PageIndexProvider` with `offset_index(rg, col)` and `column_index(rg, col)`
+  (`src/file/metadata/page_index.rs`).
+
+Re-check: grep those files for `feature = "encryption"`, `split_compression_string` and
+`fn page_index`.
+
 ## Crate versions
 
 On 2026-12-07 the latest `parquet` on crates.io is **60.2.0**. 59.2.0 was chosen only because

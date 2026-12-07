@@ -13,6 +13,14 @@ mimalloc = "0.1.52"
 # Every codec, so any input can be read. `flate2-zlib-rs` picks a pure-Rust zlib, so no C zlib is
 # needed.
 parquet = { version = "60.2.0", default-features = false, features = ["arrow", "zstd", "snap", "lz4", "flate2", "flate2-zlib-rs", "brotli"] }
+thiserror = "2.0.21"
+
+[dev-dependencies]
+# The same arrow version as `parquet`'s, to build test fixtures with its Arrow writer.
+arrow-array = { version = "60.2.0", default-features = false }
+arrow-schema = { version = "60.2.0", default-features = false }
+proptest = "1.12.0"
+tempfile = "3.27.0"
 
 [lints.rust]
 unsafe_code = "forbid"
