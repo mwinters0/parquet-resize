@@ -30,8 +30,14 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **The same file given twice** (same device and inode) is refused.
 - **An existing final or temp name** in `--out-dir` is a usage error (exit 2).
 - **Column orders**: arrow-rs derives them from the schema and can't write others, so inputs
-  whose column orders differ from those (including none) are refused (spec "Metadata"). Files
-  written by arrow-rs always match.
+  whose column orders differ from those (including none) are refused by `plan` and `write`
+  alike whenever an output is rewritten (spec "Metadata"). Files written by arrow-rs always
+  match.
+- **Rows out of the declared order inside a row group being resized** refuse the run (exit 3),
+  though copying such a row group would pass: resizing compares rows, and can't place a
+  boundary in rows that aren't sorted (spec "Cutting a resize run").
+- **A resize run mixing level-less codecs** (snappy and lz4_raw in one column) without
+  `--compression` is a usage error, rather than picking one (spec "Options").
 - **INT96 columns** refuse re-encoding (exit 3): arrow-rs's writer panics on INT96.
 - **Unknown codec level**: re-encoding without `--compression` is a usage error only for codecs
   with levels; snappy, lz4_raw and uncompressed chunks keep their codec.
@@ -51,6 +57,37 @@ When an item is settled, delete it here and leave the spec saying what is.
   count is uncompressed bytes ÷ target rounded, raised so none exceeds the max (spec
   "Re-encoding").
 - In `plan`, a kept file's `how` is `"kept"`, and every rewritten output is `estimated`.
+
+### Resizing
+- **The size measure** (spec "Cutting a resize run"): rows are measured by their plain-encoded
+  size plus a byte, scaled per source row group by its `total_byte_size` over the footer's
+  estimate of the same sum. A proxy, chosen so cut points don't depend on decode batches; the
+  writer's real `total_byte_size` of the result can differ (2% on the test table).
+- **The cut rule**: aim at `U / n` with `n` the plan's count; cut at the boundary nearest the
+  aim; a tail under half an aim joins the last row group; a row that would take a row group
+  over the maximum starts a new one only if what it leaves is at least the minimum. Small
+  leftover row groups (below the minimum) can still occur next to a giant value.
+- **Ties**: a row group held open by a tie may exceed `--row-group-max`, with a new warning
+  kind, `resized_row_group_over_max`, also used (with another detail) when the measure falls
+  short of what the writer counted.
+- **Byte-string sort keys must differ within 56 bytes** to cut between them, a margin under
+  arrow-rs's 64-byte statistics truncation. Sort keys sharing longer prefixes resize into
+  fewer, larger row groups.
+- **Dictionary and data page encoding are decided per decode run** (on only if every source
+  chunk in the run has it); statistics, page index and bloom filters per row group, from the
+  sources it holds rows of. A run mixing dictionary and plain sources writes plain everywhere.
+- **Resized row groups use data pages v2 only if every source file is version 2.**
+
+### Bloom filters of resized chunks
+- **Sizing** (spec "Metadata"): each source bitset's share by rows, summed, rounded up to a
+  power of two. Rounding up can double a filter (a share of 1,027 bytes gets 2,048).
+- **The writer starts each filter at the run's total and folds at 10⁻¹²** before the tool folds
+  it to the sources' share: a filter can end smaller than the share when the share is nearly
+  empty. The constant (`SOURCE_SIZED_FOLD_FPP`) is a judgement, not measured.
+- **Overrides**: with `--bloom-fpp` alone, ndv defaults to the column's values in the whole run
+  (an upper bound), which makes large starting filters for long runs; `--bloom-ndv` alone uses
+  arrow-rs's default fpp, 0.05. Overrides don't apply to chunks re-encoded one to one, which
+  carry their source's filter.
 
 ### Metadata
 - **`created_by`** is `parquet-resize version <version>`, the form parquet-java parses.
@@ -76,8 +113,25 @@ When an item is settled, delete it here and leave the spec saying what is.
 
 - **No acceptance run on real data with `write` yet.** Peak memory, wall time, and the memory
   constants above need checking in the 8 GiB container (`mise run acceptance`).
-- **Untested by integration tests**: column-order disagreement and legacy/deprecated statistics
-  (arrow-rs can't write such files; unit tests only); encryption only on hand-tampered files.
+- **Untested by integration tests**: column orders that differ from the schema's (only inputs
+  declaring none are tested, by tampering) and legacy/deprecated statistics (arrow-rs can't
+  write such files; unit tests only); encryption only on hand-tampered files.
+- **Untested resizing paths**: an I/O error while walking page headers or reading a bloom
+  filter header (exit 5; no fault injection); the verification failures for a staged row group
+  with wrong `sorting_columns` or a non-strict boundary (pass 1 can't be made to produce one);
+  `resized_row_group_over_max` from a short measure rather than a tie; a resized chunk whose
+  sources lack statistics (dropped by the trim); sort keys of dictionary, `Float16`,
+  `Decimal256` or descending columns in a real run (unit tests cover keys only); a bloom filter
+  folded below its sources' share.
+- **Resizing's measure is only measured on the test table.** Dictionary-heavy columns, real
+  months, and footers without size statistics or null counts (which make the estimate, and so
+  the scaling, inexact) are unmeasured.
+- **Byte-identical outputs across memory limits** with resizing were seen at test scale only;
+  the tests assert identical cut points, which the rule guarantees.
+- **Re-encoded chunks always get size statistics** (arrow-rs's default), even where the
+  sources had none: a feature the inputs didn't have.
+- **A resize run with bloom filters opens its inputs twice**: once to read the filters' headers
+  (their sizes), once to decode.
 - **Never exercised**: the reflink fallback (hard links win where reflinks work); real signals
   sent to the binary (only the in-process stop flag is tested); the full-disk test on a small
   tmpfs (spec "Testing" item 2).
@@ -86,7 +140,8 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **Decoded size is underestimated** for dictionary-encoded byte-array chunks without size
   statistics (spec "Memory and threads").
 - **Bloom filters of a row group are held in memory** until written after it, up to 128 MiB
-  each.
+  each. A resize run's writers also hold each filter at its starting size while the row group
+  is written; the budget counts twice their sum, but it isn't measured.
 - **A resize estimate in `plan` assumes pass 1 can cut**: a run where the first sort column is
   all one value gets fewer row groups in `write` than `plan` shows.
 - **`findings.md` cites `parquet` 59.2.0 line numbers** in its older sections, never re-checked

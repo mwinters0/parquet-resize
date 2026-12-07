@@ -412,4 +412,28 @@ pub mod tamper {
         out.extend(b"PAR1");
         std::fs::write(path, out).unwrap();
     }
+
+    /// Removes the footer's column orders (`FileMetaData` field 7), as a writer that declares
+    /// none leaves it. arrow-rs writes them last, as a list of `TYPE_DEFINED_ORDER`s.
+    pub fn drop_column_orders(path: &Path, leaves: usize) {
+        let bytes = std::fs::read(path).unwrap();
+        let (start, len) = footer(&bytes);
+        let metadata = &bytes[start..start + len];
+        let mut orders = vec![0x19, ((leaves as u8) << 4) | 0x0c];
+        for _ in 0..leaves {
+            orders.extend([0x1c, 0x00, 0x00]);
+        }
+        orders.push(0x00);
+        assert!(
+            metadata.ends_with(&orders),
+            "the column orders are the footer's last field"
+        );
+        let mut kept = metadata[..len - orders.len()].to_vec();
+        kept.push(0x00);
+        let mut out = bytes[..start].to_vec();
+        out.extend(&kept);
+        out.extend((kept.len() as u32).to_le_bytes());
+        out.extend(b"PAR1");
+        std::fs::write(path, out).unwrap();
+    }
 }

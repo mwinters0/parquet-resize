@@ -238,6 +238,55 @@ a source over 256 KiB at level L holds the window plus hash and chain tables, ab
 hashLog 23, so 4 + 32 + 32 MiB; level 22 is 27/27/25, so 128 + 512 + 128 MiB. Smaller sources
 get smaller parameters. Re-check: read the table.
 
+## arrow-rs `parquet` 60.2.0: bloom filters and statistics truncation
+
+Source: the crates.io copy of `parquet-60.2.0`. Paths are under its `src/`.
+
+- **Sizes are powers of two.** `Sbbf::new_with_num_of_bytes` clamps a request to 32 bytes–128 MiB
+  and rounds it up to a power of two (`bloom_filter/mod.rs:336-346`). `new_with_ndv_fpp` asks
+  for `−8·ndv / ln(1 − fpp^(1/8))` bits (`:349-370`). The tool repeats that arithmetic
+  (`normalize::resize::ndv_fpp_bytes`, checked against arrow-rs in its unit tests).
+- **The writer folds the filters it builds.** A column writer with a bloom filter enabled starts
+  it at the size for the properties' `ndv` and `fpp` (`column/writer/encoder.rs:463-472`), and
+  when the chunk is closed folds it to the smallest size whose estimated false-positive
+  probability, from its fill, stays within `fpp` (`encoder.rs:261-264`,
+  `arrow/arrow_writer/byte_array.rs:765-768`, `Sbbf::fold_to_target_fpp` at
+  `bloom_filter/mod.rs:755`). An `ndv` not set defaults to `max_row_group_row_count`
+  (`file/properties.rs:697-707`). So a filter's final size depends on the values, not only on
+  `ndv`; arrow-rs-written sources' filters are already folded.
+- **Folding is OR-ing adjacent blocks.** The block of a hash is `(hash >> 32) · blocks >> 32`, so
+  halving the block count maps block `i` to `i / 2`. `Sbbf::union` folds a larger filter into a
+  smaller one on the fly (`bloom_filter/mod.rs:668`), which is how the tool sizes a resized
+  chunk's filter down to its sources' share.
+- **Dictionary-encoded chunks** get their filter from the dictionary's distinct values
+  (`encoder.rs:240-242`), and get one at all only with
+  `bloom_filter_for_dictionary_encoded_chunks`, true by default (`file/properties.rs:824-831`).
+- **Statistics are truncated to 64 bytes** by default (`DEFAULT_STATISTICS_TRUNCATE_LENGTH`,
+  `file/properties.rs:56`): a byte-array minimum to a prefix, a maximum to a prefix with its
+  last character incremented. Two sort values that differ only after their first 64 bytes can
+  therefore tie in row-group statistics, which is why resizing needs a difference within the
+  first 56 bytes to cut between them (spec, "Cutting a resize run").
+
+Re-check: read those lines; `cargo nextest run bitset_sizes_follow_arrow_rs`.
+
+## Resizing lands near the target
+
+`tests/resize.rs`, `a_large_row_group_splits_into_row_groups_near_the_target`: one row group of
+4,000 rows of the test table (a timestamp, an id, a `string_view` body, a list, a struct, with
+nulls), `total_byte_size` 138,460, resized with a target of a quarter of that (34,615) at
+zstd(15). It became 4 row groups of 33,815, 34,144, 34,140 and 33,866 bytes `total_byte_size`:
+within 2.5% of the aim, and 2% below the source's total in all (each row group's dictionaries
+and pages differ from the source's). Re-check: print the sizes in that test.
+
+## Decode batches and resized outputs
+
+`tests/resize.rs`, `outputs_are_byte_identical_whatever_the_thread_count_and_cut_the_same_whatever_the_batch`:
+a 3,000-row resize run decoded in full batches and, under `--memory-limit 400MiB` (a 16 MiB
+budget), one row per batch, gave the same row-group cut points, as the rule guarantees, and here
+also byte-identical files: at this scale no page reaches arrow-rs's limits, so where its input
+batches end didn't move a page boundary. That is not guaranteed in general (see "Where pages end
+depends on where the writer's input batches end"); the test asserts the cut points only.
+
 ## Key-value entries reach Arrow schemas
 
 The Arrow reader turns every key-value entry but `ARROW:schema` into Arrow schema metadata, so

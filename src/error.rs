@@ -33,10 +33,6 @@ pub enum Error {
     /// The run was stopped by a signal (exit 128 + the signal's number).
     #[error("interrupted by {0}")]
     Interrupted(Signal),
-
-    /// A stage that this build does not implement yet (exit 1).
-    #[error("{0} is not implemented yet")]
-    NotImplemented(&'static str),
 }
 
 /// The signals that stop a run.
@@ -67,7 +63,6 @@ impl Error {
             Error::Io { .. } => 5,
             Error::Interrupted(Signal::Interrupt) => 130,
             Error::Interrupted(Signal::Terminate) => 143,
-            Error::NotImplemented(_) => 1,
         }
     }
 

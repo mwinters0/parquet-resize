@@ -50,9 +50,10 @@ pub struct StagedUnit {
     pub sources: Vec<RowGroupId>,
     /// The first sort column's bounds, with an order in force.
     pub sort: Option<Bounds>,
-    /// The largest uncompressed page decoded to write it: [`page_bound`] over its sources in
-    /// `plan`.
+    /// The largest uncompressed page decoded to write it: [`page_bound`] over its sources.
     pub max_page: u64,
+    /// Whether resizing would have ended it sooner but for a tie in the first sort column.
+    pub tie_held: bool,
 }
 
 /// One unit of the plan, in data order: a copied row group, or a staged one.
@@ -116,6 +117,9 @@ pub struct Warning {
 pub enum WarningKind {
     /// A row group over `--row-group-max` holds a single row, so it can't be split.
     RowGroupOverMax,
+    /// A row group resizing wrote is over `--row-group-max`, though it has several rows: the
+    /// first sort column ties across the rows where it would have been cut.
+    ResizedRowGroupOverMax,
     /// An output is larger than `--file-max`.
     OutputOverMax,
 }
@@ -125,6 +129,7 @@ impl WarningKind {
     pub fn as_str(self) -> &'static str {
         match self {
             WarningKind::RowGroupOverMax => "row_group_over_max",
+            WarningKind::ResizedRowGroupOverMax => "resized_row_group_over_max",
             WarningKind::OutputOverMax => "output_over_max",
         }
     }
@@ -162,6 +167,11 @@ impl Plan {
         estimated: bool,
     ) -> Plan {
         assert_eq!(staged.len(), classification.decode_runs.len());
+        let resized_warnings = if estimated {
+            Vec::new()
+        } else {
+            resized_over_max(inputs, options, &classification, &staged)
+        };
         let (units, slots) = build_units(inputs, &classification, staged, estimated);
         let planner_units: Vec<Unit> = units
             .iter()
@@ -216,6 +226,7 @@ impl Plan {
                 });
             }
         }
+        warnings.extend(resized_warnings);
         for (k, output) in outputs.iter().enumerate() {
             let OutputKind::Rewritten { units: range } = &output.kind else {
                 continue;
@@ -246,6 +257,69 @@ impl Plan {
 /// Renders a size for messages.
 fn show(bytes: u64) -> String {
     format!("{} ({bytes} bytes)", format_size(bytes))
+}
+
+/// The warnings for row groups resizing wrote over `--row-group-max` (`staged[r]` being decode
+/// run `r`'s): one holding a single row, which can't be split, or several, which a tie in the
+/// first sort column kept together, or whose sizes were measured below what the writer counted.
+fn resized_over_max(
+    inputs: &Inputs,
+    options: &Options,
+    classification: &Classification,
+    staged: &[Vec<StagedUnit>],
+) -> Vec<Warning> {
+    let Some(bounds) = &options.row_group_size else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (run, units) in classification.decode_runs.iter().zip(staged) {
+        if !matches!(run.kind, DecodeKind::Resize { .. }) {
+            continue;
+        }
+        for u in units.iter().filter(|u| u.uncompressed_bytes > bounds.max) {
+            let first = u.sources[0];
+            let from = format!(
+                "a row group resized from input {} ({}), row group {}",
+                first.input,
+                inputs.files[first.input].path.display(),
+                first.row_group
+            );
+            let (kind, why) = if u.rows == 1 {
+                (
+                    WarningKind::RowGroupOverMax,
+                    "in a single row, which can't be split".to_owned(),
+                )
+            } else if u.tie_held {
+                (
+                    WarningKind::ResizedRowGroupOverMax,
+                    format!(
+                        "in {} rows: the first sort column ties across the rows where it would                          have been cut, and a row group ends only where it strictly increases",
+                        u.rows
+                    ),
+                )
+            } else {
+                (
+                    WarningKind::ResizedRowGroupOverMax,
+                    format!(
+                        "in {} rows: their sizes, measured from their values, came to less than                          the writer counted",
+                        u.rows
+                    ),
+                )
+            };
+            out.push(Warning {
+                kind,
+                input: Some(first.input),
+                row_group: Some(first.row_group),
+                output: None,
+                detail: format!(
+                    "{from}: {} uncompressed, over --row-group-max {}, {why}",
+                    show(u.uncompressed_bytes),
+                    show(bounds.max)
+                ),
+            });
+        }
+    }
+    out
 }
 
 /// The warning for rewritten output `k`, of `bytes`, which is over `--file-max`: why it is.
@@ -424,6 +498,7 @@ pub fn estimate_staged(inputs: &Inputs, classification: &Classification) -> Vec<
                         sources: vec![id],
                         sort: rg.first_sort.clone(),
                         max_page: page_bound(rg),
+                        tie_held: false,
                     }
                 })
                 .collect(),
@@ -473,6 +548,7 @@ fn estimate_resized(inputs: &Inputs, sources: &[RowGroupId], n: u64) -> Vec<Stag
                     .filter_map(|&s| rgs[s].first_sort.clone())
                     .reduce(|a, b| union(&a, &b)),
                 max_page: held.iter().map(|&s| page_bound(rgs[s])).max().unwrap_or(0),
+                tie_held: false,
             }
         })
         .collect()

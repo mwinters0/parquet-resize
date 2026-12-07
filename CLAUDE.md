@@ -17,8 +17,9 @@ belongs in the code or its defaults. It depends on arrow-rs's `parquet` crate, n
 DataFusion.
 
 **`docs/spec.md` is the spec**, and `docs/findings.md` holds measured facts with how to re-check
-each. Read the relevant spec section before changing behaviour. When a decision changes, edit
-the spec in place.
+each. `docs/open-items.md` lists the decisions worth another look and the known gaps. Read the
+relevant spec section before changing behaviour. When a decision changes, edit the spec in
+place.
 
 ## Commands
 
@@ -56,6 +57,8 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
 3. **`normalize`** (pass 1, only when needed): re-encode row groups for a codec change, or
    resize them when `--row-group-target` is given, into staging files. Column settings mirror
    the inputs, and the order-sensitive value hash is checked against the staging file.
+   `normalize::resize` holds the cut rule (rows measured by their plain-encoded size, cut only
+   where the first sort column strictly increases) and the bloom filter sizing.
 4. **`assemble`** (pass 2): write each output by `SerializedRowGroupWriter::append_column`
    (byte copy, offsets rewritten), starting from arrow-rs's `parquet-concat`, but with
    `WriterProperties` that carry the inputs' metadata over (the spec's "Metadata" section).

@@ -131,7 +131,7 @@ fn write_writes_the_outputs_and_prints_the_manifest() {
 }
 
 #[test]
-fn write_that_needs_resizing_exits_1() {
+fn write_that_resizes_exits_0() {
     let fx = Fixture::new();
     let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
     let out_dir = fx.path("out");
@@ -150,13 +150,19 @@ fn write_that_needs_resizing_exits_1() {
         a.to_str().unwrap(),
     ]);
     let err = stderr(&out);
-    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(
-        err.contains("row-group resizing (pass 1) is not implemented yet"),
+        err.contains("staged run 1/1 (input 0): 2 row group(s)"),
         "{err}"
     );
-    assert!(out.stdout.is_empty());
-    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+    let m: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(m["outputs"][0]["row_groups"], 2);
+    assert_eq!(m["outputs"][0]["sources"][0]["mode"], "reencoded");
+    let names: Vec<_> = std::fs::read_dir(&out_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(names, ["p1.parquet"]);
 }
 
 #[test]
@@ -183,4 +189,29 @@ fn resizing_a_codec_with_a_level_needs_compression_exit_2() {
     assert_eq!(out.status.code(), Some(2), "{err}");
     assert!(err.contains("pass --compression"), "{err}");
     assert!(out.stdout.is_empty());
+}
+
+#[test]
+fn plan_and_write_both_refuse_column_orders_the_writer_cant_keep() {
+    let fx = Fixture::new();
+    let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
+    common::tamper::drop_column_orders(&a, 6);
+    let out_dir = fx.path("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let plan = run(&["plan", "--file-target", "1GiB", a.to_str().unwrap()]);
+    let write = run(&[
+        "write",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--name",
+        "p{}.parquet",
+        a.to_str().unwrap(),
+    ]);
+    for out in [plan, write] {
+        let err = stderr(&out);
+        assert_eq!(out.status.code(), Some(3), "{err}");
+        assert!(err.contains("declare no column orders"), "{err}");
+        assert!(out.stdout.is_empty());
+    }
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
 }

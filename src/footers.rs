@@ -112,6 +112,55 @@ impl RowGroupSummary {
             .iter()
             .fold(0u64, |sum, c| sum.saturating_add(c.decoded_bytes))
     }
+
+    /// Its rows' plain size, estimated from its footer: one byte per row plus its chunks'
+    /// [`plain_bytes`]. Resizing measures each row in the same units from its values, and
+    /// scales the row group's rows by its `total_byte_size` over this (`docs/spec.md`,
+    /// "Re-encoding").
+    pub fn plain_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .fold(self.rows, |sum, c| sum.saturating_add(c.plain_bytes))
+    }
+}
+
+/// The size of `column`'s values in Parquet's plain encoding, estimated from its metadata: its
+/// non-null values (`num_values` less the statistics' null count, or all of them without one)
+/// times their physical width (1 for a boolean), or for byte arrays their unencoded bytes from
+/// the size statistics plus 4 bytes of length each; a byte-array chunk without size statistics
+/// counts its `total_uncompressed_size` instead.
+pub fn plain_bytes(column: &ColumnChunkMetaData) -> u64 {
+    use parquet::basic::Type;
+    let values = u64::try_from(column.num_values()).unwrap_or(0);
+    let nulls = column
+        .statistics()
+        .and_then(|s| s.null_count_opt())
+        .unwrap_or(0);
+    let non_null = values.saturating_sub(nulls);
+    match column.column_type() {
+        Type::BYTE_ARRAY => match column
+            .unencoded_byte_array_data_bytes()
+            .and_then(|b| u64::try_from(b).ok())
+        {
+            Some(bytes) => bytes.saturating_add(non_null.saturating_mul(4)),
+            None => u64::try_from(column.uncompressed_size()).unwrap_or(0),
+        },
+        t => non_null.saturating_mul(plain_width(t, column.column_descr().type_length())),
+    }
+}
+
+/// A fixed-width physical type's width in Parquet's plain encoding, a boolean counted as one
+/// byte (`type_length` is a fixed-length byte array's).
+pub fn plain_width(t: parquet::basic::Type, type_length: i32) -> u64 {
+    use parquet::basic::Type;
+    match t {
+        Type::BOOLEAN => 1,
+        Type::INT32 | Type::FLOAT => 4,
+        Type::INT64 | Type::DOUBLE => 8,
+        Type::INT96 => 12,
+        Type::FIXED_LEN_BYTE_ARRAY => u64::try_from(type_length).unwrap_or(0),
+        Type::BYTE_ARRAY => 4,
+    }
 }
 
 /// An estimate of `column`'s size decoded into Arrow arrays: its values times their width (16
@@ -163,6 +212,12 @@ pub struct ChunkSummary {
     pub max_page_from_headers: bool,
     /// An estimate of its size decoded into Arrow arrays ([`decoded_bytes`]).
     pub decoded_bytes: u64,
+    /// `num_values`: its leaf values, nulls included.
+    pub values: u64,
+    /// An estimate of its values' size in the plain encoding ([`plain_bytes`]).
+    pub plain_bytes: u64,
+    /// Where its bloom filter starts, if it has one.
+    pub bloom_offset: Option<u64>,
     /// How it was written, as far as its metadata shows.
     pub settings: ChunkSettings,
 }
@@ -509,13 +564,17 @@ impl<'a> Collector<'a> {
                 let mut max_page = uncompressed;
                 let mut max_page_from_headers = false;
                 if budget.is_some_and(|b| u128::from(uncompressed) * 3 > u128::from(b)) {
-                    let walk = crate::pages::largest_page(&footer.file, col).map_err(|why| {
-                        Error::Refused(format!(
-                            "{}, column `{}`: {why}",
-                            rg_name(),
-                            col.column_path().string()
-                        ))
-                    })?;
+                    let at = || format!("{}, column `{}`", rg_name(), col.column_path().string());
+                    let walk =
+                        crate::pages::largest_page(&footer.file, col).map_err(|e| match e {
+                            crate::pages::PageError::Io(error) => Error::Io {
+                                context: format!("{}: can't read its page headers", at()),
+                                error,
+                            },
+                            crate::pages::PageError::Corrupt(why) => {
+                                Error::Refused(format!("{}: {why}", at()))
+                            }
+                        })?;
                     max_page = walk.largest;
                     max_page_from_headers = true;
                 }
@@ -526,6 +585,11 @@ impl<'a> Collector<'a> {
                     max_page,
                     max_page_from_headers,
                     decoded_bytes: decoded_bytes(col),
+                    values: refuse_negative("value count", col.num_values())?,
+                    plain_bytes: plain_bytes(col),
+                    bloom_offset: col
+                        .bloom_filter_offset()
+                        .and_then(|o| u64::try_from(o).ok()),
                     settings: ChunkSettings::infer(col, column_index, offsets.is_some()),
                     data_pages: offsets.map(|o| o.page_locations().len()),
                     largest_page_bytes: offsets.map(|o| {

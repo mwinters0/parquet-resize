@@ -122,7 +122,8 @@ and Parquet's deprecated Hadoop-framed `lz4` is refused in favour of `lz4_raw`. 
 reason, a row group re-encoded without `--compression` (only resizing does that) keeps its
 chunks' codec only where the codec has no level: a chunk in zstd, gzip or brotli (or lzo or
 Hadoop lz4) to be re-encoded with no `--compression` is a usage error, raised at planning, that
-asks for `--compression`.
+asks for `--compression`. So is a resize run whose chunks of one column have different codecs
+(say snappy and lz4_raw) with no `--compression`, since its row groups would mix them.
 
 The ranges must satisfy `0 < min <= target <= max`, or it is a usage error. `--recompress`
 needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
@@ -133,11 +134,10 @@ needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
 | Code | Meaning |
 |---|---|
 | 0 | every output written, verified and renamed into place (or no output, because every input was empty) |
-| 1 | a stage this build does not implement yet: row-group resizing (a resize run in pass 1), refused before anything is written |
 | 2 | usage error, including an output's final or temp name already existing in `--out-dir`, and a re-encode whose codec level is unknown (see "Options") |
-| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet or can't be decoded, column orders the writer can't reproduce (`write` only, see "Metadata"), a schema pass 1 can't re-encode (an `INT96` column; `write` only, see "Re-encoding"), an input that changed since its footer was read |
+| 3 | inputs refused: order (between row groups, or, in rows being resized, between rows), schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet or can't be decoded, column orders the writer can't reproduce (see "Metadata"), a schema pass 1 can't re-encode (an `INT96` column; `write` only, see "Re-encoding"), an input that changed since its footer was read |
 | 4 | verification failed, including re-encoded values that don't hash as the input's |
-| 5 | I/O error, or out of space |
+| 5 | I/O error (reading page or bloom filter headers included), or out of space |
 | 130 / 143 | interrupted (SIGINT / SIGTERM) |
 
 On any non-zero exit, no file of the run is left under a final name, and every temp and staging
@@ -312,10 +312,48 @@ Row groups are copied byte for byte unless one of two things requires re-encodin
     below the minimum) is not resized, since nothing would change: it is copied, or re-encoded
     one to one for a codec change.
   - With an order in force, new row-group boundaries are placed only where the first sort
-    column strictly increases.
+    column strictly increases (see "Cutting a resize run").
   - A row group over the maximum that holds a single row cannot be split. It counts as within
     the bounds: it is copied (or re-encoded one to one for a codec change), and reported as a
     warning.
+
+**Cutting a resize run.** A resize run's rows are decoded as one stream, its inputs opened one
+at a time in order, and cut into row groups by a rule that depends only on the rows' values in
+order and the options: never on where decode batches end, the thread count or the memory limit.
+- **The size measure.** Row groups are bounded by `total_byte_size`, which the writer computes
+  only once a row group is written, and whose pages depend on where its input batches end. So
+  each row is measured from its decoded values instead: one byte, plus, for each non-null leaf
+  value, its size in Parquet's plain encoding (its physical type's width, a boolean counted as
+  one byte, a byte array's length plus 4). The footer estimates the same sum for a whole source
+  row group: per chunk, `num_values` less the null count, times the width, or for byte arrays
+  the size statistics' `unencoded_byte_array_data_bytes` plus 4 per value (a byte-array chunk
+  without size statistics counts its `total_uncompressed_size`), plus one byte per row. Each
+  source row group's rows are scaled by its `total_byte_size` over that estimate: the rows
+  through row `k` are given `⌊P(k) · U / E⌋`, with `P(k)` their measured sizes summed, `U` its
+  `total_byte_size` and `E` the estimate, so they add up to `U` when the estimate is exact, and
+  dense and sparse stretches keep their own scale. All in exact integers.
+- **The rule.** The run's `total_byte_size`, `U`, is cut into the planned number of row groups
+  `n` (see above), each aiming at `U / n`. Before each row but the run's first, with `acc` the
+  open row group's size, `x` the row's and `done` the size of every row before it, the row
+  group ends there if the boundary is eligible and either:
+  - `acc + x/2 ≥ U/n`: the nearer of the boundaries either side of the aim. But if what is left,
+    `U − done`, is above nothing and below half an aim, the rest joins this row group, so a run
+    doesn't end in a small one; or
+  - `acc + x > --row-group-max` and `acc ≥ --row-group-min`: the row would take the row group
+    over the maximum, and what it leaves behind is within the bounds. A giant value therefore
+    gets a row group of its own.
+- **Ties.** With an order in force, a boundary is eligible only where the first sort column
+  strictly increases from the row before to the row after, compared as its statistics compare
+  (see "Declared sort order": by type, in the declared direction, floats numerically). Byte
+  strings must differ within their first 56 bytes, because the writer truncates byte-array
+  statistics to 64 bytes (at a character boundary for strings, rounding a maximum up), which
+  could otherwise make the boundary a tie in the output's statistics. Where the rule wants a cut
+  at a tie, the row group goes on to the next eligible boundary, and may end over
+  `--row-group-max`: a warning, `resized_row_group_over_max`.
+- **Rows out of order.** A row whose first sort column comes before the previous row's, which
+  row-group statistics can't show, refuses the run (exit 3), suggesting `--no-sort-order` or the
+  real order.
+- Cuts within a decoded batch slice it at row positions; the writer is given the slices.
 
 Whatever the reason, a row group is re-encoded whole. No row group mixes copied and re-encoded
 chunks, even though arrow-rs allows it.
@@ -331,16 +369,16 @@ compressing are expected to cost far more. Each staging file is deleted as soon 
 copied its last row group.
 
 **Pass 1** executes the plan's decode runs in data order. For each:
-- it opens the run's input (one input at a time; a codec-change run lies within one input),
-  checks it is the size, row-group count and row counts planned (or refuses, exit 3), and reads
-  the run's row groups in order with the Arrow reader, in batches sized in bytes (see "Memory
-  and threads"). Rows are never reordered;
+- it opens the run's inputs one at a time, in order (a codec-change run lies within one input;
+  a resize run may span several), checks each is the size, row-group count and row counts
+  planned (or refuses, exit 3), and reads the run's row groups in order with the Arrow reader, in
+  batches sized in bytes (see "Memory and threads"). Rows are never reordered;
 - it encodes them into one staging file for the run in `--staging-dir`,
   `.parquet-resize-<pid>-run<NNNNN>.staging.parquet`, created exclusively and tracked like a
   temp file. A codec change
   begins a staged row group at each source row group, so a staged row group holds exactly its
-  source's rows. That cut, and the settings below, are all that is specific to a codec change:
-  resizing feeds the same decoder, encoder, value hash and staging file, and cuts elsewhere;
+  source's rows. Resizing feeds the same decoder, encoder, value hash and staging file, and cuts
+  where "Cutting a resize run" says;
 - once the file's footer is written, it is fsynced, decoded again, and its value hash compared
   with the input's (see "Verifying"). Its row groups' exact sizes, rows and first-sort-column
   bounds are the units `write` plans again with.
@@ -350,8 +388,9 @@ column, which arrow-rs reads as a timestamp and can't write back, or an Arrow ty
 hash doesn't cover (unions and run-end encoded arrays, which the Parquet reader doesn't
 produce).
 
-**Settings mirror the inputs.** A staged row group is written with its source row group's
-settings, column by column, read from the source chunk's metadata:
+**Settings mirror the inputs.** A row group re-encoded one to one is written with its source
+row group's settings, column by column, read from the source chunk's metadata (a resized row
+group's are merged from its sources', see "Metadata"):
 - **dictionary** or not: on if the chunk has a dictionary page or dictionary-encoded data pages.
   The writer falls back from a full dictionary by itself, as the source's writer did;
 - **data page encoding** (e.g. `DELTA_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`):
@@ -363,8 +402,8 @@ settings, column by column, read from the source chunk's metadata:
   none otherwise;
 - **offset index**: kept exactly where the source chunk had one (the writer builds one, and a
   chunk whose source had none drops it);
-- **writer version** (data page v1 or v2, and v2's default fallback encodings): the source
-  file's;
+- **writer version** (data page v1 or v2, and v2's default fallback encodings): v2 if every
+  source file's version is 2;
 - **codec**: `--compression`'s, or without it the chunk's own (see "Options");
 - **`sorting_columns`**: the order in force, on every row group, staging and output alike.
 
@@ -390,13 +429,33 @@ did.
     the staging row group, so it is written after that row group like a copied one's; pass 2
     then copies it from staging. The writer rebuilds its statistics, page encoding statistics
     and page index, at the source's levels (see "Settings mirror the inputs").
-  - A resized chunk gets a feature only if **all** of its source chunks had it, and it is
-    computed fresh. A bloom filter is built from the values as they are written. It is sized
-    from the sum of the source filters' bytes, or for a split in proportion to rows, capped at
-    Parquet's 128 MiB maximum, so the bits per value stay about the inputs'.
-    `--bloom-fpp`/`--bloom-ndv` override that sizing.
+  - A resized chunk gets a feature only if **all** of its source chunks (those it holds rows
+    of) had it, and it is computed fresh: statistics (chunk level), a column index (page
+    level), an offset index and a bloom filter are written by the writer from the values, and
+    each row group drops those that not all of its own sources had. Dictionary encoding and
+    the data page encoding must be chosen before any row is written, so they are decided for
+    the whole decode run: a dictionary only if every source chunk of the column in the run has
+    one, an encoding only if all name the same one (else the writer's default). The codec is
+    the one the run's chunks share (see "Options"), or `--compression`'s.
+  - **A resized chunk's bloom filter** is built by arrow-rs's writer from the values written
+    (xxHash64 of the plain encoding, from the dictionary for dictionary-encoded pages). Its
+    bitset is sized from the sources' bitsets (their headers' `numBytes`): the sum, over the row
+    group's sources, of each source filter's bitset times the share of that source's rows the
+    row group holds (all of it when merging), rounded up to a power of two between 32 bytes and
+    128 MiB as arrow-rs rounds, so bits per value stay about the inputs'. The writer starts the
+    filter at the largest such size in the run (the sum over the run), and, as arrow-rs's
+    writer does, folds it (`Sbbf::fold_to_target_fpp`) while its estimated false-positive
+    probability stays at most 10⁻¹², which only a filter its values fill very sparsely allows;
+    the result is then folded (`Sbbf::union`) to the sources' size if it is larger. A filter is
+    therefore never larger than its sources' share, and smaller only where that share is
+    nearly empty. With `--bloom-ndv N` and/or `--bloom-fpp P`, the filter is arrow-rs's for
+    them instead: sized for N distinct values (default: the column's values in the decode run,
+    which no row group exceeds) at probability P (default arrow-rs's 0.05), then folded while
+    its estimated probability stays within P. The overrides apply only to resized chunks; a
+    chunk re-encoded one to one carries its source's filter.
   - Mixed inputs, where some chunks of a column have a feature and others don't, give mixed
-    outputs. That is valid Parquet.
+    outputs: copied and one-to-one chunks keep their source's features, and a resized chunk
+    holding rows of both lacks it. That is valid Parquet.
 - **Per row group:** `sorting_columns` is the order in force (see "Declared sort order"). Set
   it through `WriterProperties::set_sorting_columns`: arrow-rs stamps the properties' value on
   every row group it closes, so default properties would erase it. arrow-rs also computes
@@ -409,10 +468,10 @@ did.
     `Utf8` for `string_view`. The writer is a plain `SerializedFileWriter`, which adds no entry
     of its own (`ArrowWriter` would write its own `ARROW:schema`);
   - the column orders are the inputs'. arrow-rs derives every output's column orders from the
-    schema (`ColumnOrder::column_order_for_type`) and has no way to write others, so `write`
-    refuses inputs (exit 3) whose column orders differ from those, including inputs that
-    declare none: their statistics would then be read in an order they may not follow. Inputs
-    written by arrow-rs always match;
+    schema (`ColumnOrder::column_order_for_type`) and has no way to write others, so `plan` and
+    `write` refuse inputs (exit 3) whose column orders differ from those, including inputs that
+    declare none, whenever an output is rewritten: their statistics would then be read in an
+    order they may not follow. Inputs written by arrow-rs always match;
   - the writer version is `PARQUET_2_0` if every input's is;
   - `path_in_schema` is still written (arrow-rs's default; some readers require it);
   - `created_by` is `parquet-resize version <version>`, in the `<application> version
@@ -494,8 +553,11 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
     context grows to the window plus hash and chain tables for its level's parameters for
     inputs over 256 KiB, `2^windowLog + 4·2^hashLog + 4·2^chainLog` (68 MiB at level 15),
     and keeps that for the writer's life; brotli is taken as 64 MiB, the others as 1 MiB;
-  - what is left, `R = budget − 5P − n·H`, goes first to the batch, `S = min(64 MiB, R / 4)`,
-    which counts twice (the Arrow arrays, and the levels computed from them);
+  - a resize run's writers build bloom filters at their starting size (see "Metadata"), and
+    folding one makes a copy: `B`, twice their sum;
+  - what is left, `R = budget − 5P − n·H − B`, goes first to the batch,
+    `S = min(64 MiB, R / 4)`, which counts twice (the Arrow arrays, and the levels computed from
+    them);
   - and the rest to threads, each holding a page assembled and its compressed copy:
     `T = clamp((R − 2S) / 2 MiB, 1, --threads or the CPU quota)`.
 
@@ -571,8 +633,13 @@ anything is renamed.
 - **Re-encoded data.** Pass 1 computes an order-sensitive hash of the decoded values (Arrow
   arrays: values and nulls, not bytes) of each decode run as it decodes the input. Once the
   staging file is written, it decodes it again, in batches of its own, and hashes it the same
-  way. The two must match, with the same row count, or the run fails (exit 4). Pass 2's copies
-  from staging are then covered by chunk hashes. The hash's canonical form:
+  way. The two must match, with the same row count, or the run fails (exit 4). The hash doesn't
+  depend on where batches or row groups begin, so it covers re-cut row groups too. Each staged
+  row group must also have the rows planned and declare the order in force in
+  `sorting_columns`, and, with an order in force, have statistics on the first sort column, and
+  within a resize run each boundary must be a strict increase of it by those statistics (exit 4
+  otherwise). Pass 2's copies from staging are then covered by chunk hashes. The hash's
+  canonical form:
   - each top-level column is a tree of nodes following its type: a list, large list, list view
     or map has one child (a map's is its entries struct), a fixed-size list one, a struct one
     per field, and a dictionary is replaced by its value type (the values its keys reference
@@ -691,7 +758,11 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   nanoseconds.
 - `warnings` have a `kind`, the `input`, `row_group` and `output` concerned where there is one,
   and a `detail` in words. `row_group_over_max` is a row group over `--row-group-max` that holds
-  a single row. `output_over_max` is an output over `--file-max`, and says why: a single row
+  a single row: an input's, which is copied, or one resizing wrote. `resized_row_group_over_max`
+  is a row group resizing wrote over `--row-group-max` with several rows: a tie in the first
+  sort column held it open past its aim (or, rarely, its rows measured smaller than the writer
+  counted them); `input` and `row_group` name its first source. Both of resizing's are known
+  only to `write`. `output_over_max` is an output over `--file-max`, and says why: a single row
   group larger than the maximum (naming it), no eligible cut inside it, or cuts that would
   leave outputs further from the target or below the floor. Warnings also go to stderr.
 

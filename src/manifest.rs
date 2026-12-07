@@ -138,7 +138,7 @@ pub enum Mode {
 /// One warning.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct WarningEntry {
-    /// `row_group_over_max` or `output_over_max`.
+    /// `row_group_over_max`, `resized_row_group_over_max` or `output_over_max`.
     pub kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input: Option<usize>,

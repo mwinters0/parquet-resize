@@ -133,38 +133,95 @@ pub fn output_codec(
     }
 }
 
-/// How a re-encoded row group is written: per column, its settings and codec, and the data
-/// page version.
+/// How a re-encoded row group is written: per column, its settings, codec and bloom filter,
+/// and the data page version.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RowGroupSettings {
     pub columns: Vec<ChunkSettings>,
     pub codecs: Vec<Compression>,
-    /// `PARQUET_2_0` (data pages v2, and v2's default fallback encodings) when the source file's
-    /// version is 2.
+    /// Per column, the bloom filter the writer builds, if it builds one: only for resized row
+    /// groups (a chunk re-encoded one to one carries its source's).
+    pub blooms: Vec<Option<BloomProps>>,
+    /// `PARQUET_2_0` (data pages v2, and v2's default fallback encodings) when the source
+    /// files' version is 2.
     pub writer_version: WriterVersion,
+}
+
+/// A bloom filter the writer builds: arrow-rs sizes it for `ndv` distinct values at false
+/// positive probability `fpp`, and when the chunk is written folds it while its estimated
+/// probability stays within `fpp`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BloomProps {
+    pub ndv: u64,
+    pub fpp: f64,
 }
 
 impl RowGroupSettings {
     /// The properties column writers are created with: these settings per column, everything
     /// else at arrow-rs's defaults (page and dictionary page size limits, the page row-count
-    /// limit, statistics truncation), and no bloom filter (a re-encoded chunk carries its
-    /// source's). The offset index is always built; the chunks whose source had none drop it.
+    /// limit, statistics truncation). The offset index is always built; the chunks whose
+    /// sources had none drop it.
     pub fn properties(&self, schema: &SchemaDescriptor) -> Arc<WriterProperties> {
         let mut b = WriterProperties::builder()
             .set_writer_version(self.writer_version)
             .set_offset_index_disabled(false)
             .set_bloom_filter_enabled(false);
-        for (i, (s, codec)) in self.columns.iter().zip(&self.codecs).enumerate() {
+        for (i, ((s, codec), bloom)) in self
+            .columns
+            .iter()
+            .zip(&self.codecs)
+            .zip(&self.blooms)
+            .enumerate()
+        {
             let path = schema.column(i).path().clone();
             b = b
                 .set_column_dictionary_enabled(path.clone(), s.dictionary)
                 .set_column_statistics_enabled(path.clone(), s.statistics)
                 .set_column_compression(path.clone(), *codec);
+            if let Some(bloom) = bloom {
+                b = b
+                    .set_column_bloom_filter_enabled(path.clone(), true)
+                    .set_column_bloom_filter_fpp(path.clone(), bloom.fpp)
+                    .set_column_bloom_filter_max_ndv(path.clone(), bloom.ndv);
+            }
             if let Some(e) = s.encoding {
                 b = b.set_column_encoding(path, e);
             }
         }
         Arc::new(b.build())
+    }
+}
+
+/// How informative a statistics level is: none, chunk, page.
+pub fn statistics_rank(s: EnabledStatistics) -> u8 {
+    match s {
+        EnabledStatistics::None => 0,
+        EnabledStatistics::Chunk => 1,
+        EnabledStatistics::Page => 2,
+    }
+}
+
+/// The settings a resized chunk is written with, from the settings of every source chunk of its
+/// column in the decode run (`docs/spec.md`, "Metadata"). Dictionary encoding and the data page
+/// encoding are fixed before any row is written, so they hold for the whole run: a dictionary
+/// only if every source chunk has one, an encoding only if every source chunk names the same
+/// one. The others are computed as generously as any row group of the run may keep them (the
+/// highest statistics level, an offset index and a bloom filter if any source chunk has one),
+/// and each row group drops what not all of its own sources have when it is ended.
+pub fn merge(sources: &[ChunkSettings]) -> ChunkSettings {
+    let first = sources.first().copied().expect("a run has row groups");
+    ChunkSettings {
+        dictionary: sources.iter().all(|s| s.dictionary),
+        encoding: first
+            .encoding
+            .filter(|e| sources.iter().all(|s| s.encoding == Some(*e))),
+        statistics: sources
+            .iter()
+            .map(|s| s.statistics)
+            .max_by_key(|s| statistics_rank(*s))
+            .unwrap_or(EnabledStatistics::None),
+        offset_index: sources.iter().any(|s| s.offset_index),
+        bloom_filter: sources.iter().any(|s| s.bloom_filter),
     }
 }
 

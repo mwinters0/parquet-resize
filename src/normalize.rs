@@ -7,33 +7,43 @@
 //! [`check_pages`] a page the memory budget can't decode.
 //!
 //! [`normalize`] then executes the plan's decode runs in order. For each, it opens the run's
-//! input (one input at a time), reads its row groups in order with the Arrow reader, in batches
-//! sized in bytes ([`RunBudget`]), and hands them to a [`StagingWriter`], which encodes columns
-//! in parallel into the run's staging file and hashes the values ([`crate::value_hash`]). A
-//! codec change ([`DecodeKind::Recompress`]) begins a staged row group at each source row
-//! group, so the boundaries stay where they are; that, and the settings each staged row group
-//! takes, are all that is specific to it. Once the staging file is written and fsynced, it is
-//! decoded again and hashed, and the two hashes must match. What each run staged comes back as
-//! a [`StagedRun`]: the exact [`StagedUnit`]s `write` re-plans with, and the file pass 2 copies
-//! them from.
+//! inputs one at a time, in order, reads its row groups in order with the Arrow reader, in
+//! batches sized in bytes ([`RunBudget`]), and hands them to a [`StagingWriter`], which encodes
+//! columns in parallel into the run's staging file and hashes the values
+//! ([`crate::value_hash`]). Where staged row groups begin is all that differs by kind:
+//! - a codec change ([`DecodeKind::Recompress`]) begins one at each source row group, so the
+//!   boundaries stay where they are, with the source's settings, and carries its bloom filters;
+//! - resizing ([`DecodeKind::Resize`]) measures and compares the run's rows one by one, cuts
+//!   them where [`resize`] says, and writes the slices between cuts, every row group with the
+//!   settings [`resize_setup`] merges from the run's sources, trimmed to what its own sources
+//!   all have.
+//!
+//! Once the staging file is written and fsynced, it is decoded again and hashed, and the two
+//! hashes must match. What each run staged comes back as a [`StagedRun`]: the exact
+//! [`StagedUnit`]s `write` re-plans with, and the file pass 2 copies them from.
 
 pub mod encode;
+pub mod resize;
 pub mod settings;
 pub mod spill;
 
+use std::cmp::Ordering;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
+use arrow_array::RecordBatch;
 use arrow_schema::ArrowError;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
 };
+use parquet::basic::Compression;
 use parquet::bloom_filter::Sbbf;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{PageIndexPolicy, RowGroupMetaData};
 use parquet::file::properties::{
-    DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, DEFAULT_PAGE_SIZE, WriterProperties, WriterVersion,
+    DEFAULT_BLOOM_FILTER_FPP, DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, DEFAULT_PAGE_SIZE,
+    EnabledStatistics, WriterProperties, WriterVersion,
 };
 
 use crate::assemble::{SourceFile, created_by};
@@ -45,8 +55,9 @@ use crate::options::{Options, format_size};
 use crate::plan::{Classification, DecodeKind, DecodeRun, StagedUnit, page_bound};
 use crate::signals::Stop;
 use crate::value_hash::{ValueDigest, ValueHash};
-use encode::StagingWriter;
-use settings::{RowGroupSettings, codec_memory, output_codec};
+use encode::{Bloom, ChunkTrim, StagingWriter};
+use resize::{Cutter, Key, RowSizer, Scale, SortKeys};
+use settings::{BloomProps, ChunkSettings, RowGroupSettings, codec_memory, output_codec};
 use spill::SPILL_BUFFER;
 
 /// What a decoded batch aims at, in bytes, when the budget holds it. Where pages end depends on
@@ -59,7 +70,8 @@ pub const BATCH_MAX: u64 = 64 << 20;
 /// codec has a level (zstd, gzip, brotli) or can't be written (lzo, Hadoop lz4): a file doesn't
 /// record the level, so the output's would be a guess. Only row-group resizing re-encodes
 /// without `--compression`; a chunk whose codec has no level (uncompressed, snappy, lz4_raw) is
-/// re-encoded with its own.
+/// re-encoded with its own, and a resize run whose chunks of one column have different such
+/// codecs is refused too, since its row groups mix them.
 pub fn check_codecs(
     inputs: &Inputs,
     classification: &Classification,
@@ -67,9 +79,24 @@ pub fn check_codecs(
 ) -> Result<()> {
     let requested = options.compression.map(|c| c.codec);
     for run in &classification.decode_runs {
+        let first = inputs.row_group(run.row_groups[0]);
         for &id in &run.row_groups {
             let rg = inputs.row_group(id);
             for (c, chunk) in rg.chunks.iter().enumerate() {
+                let theirs = first.chunks[c].codec;
+                if requested.is_none() && chunk.codec != theirs {
+                    return Err(Error::Usage(format!(
+                        "input {} ({}), row group {}, is resized together with input {}, row                          group {}, and their column `{}` is compressed with {} in one and {} in                          the other: pass --compression with the codec to write",
+                        id.input,
+                        inputs.files[id.input].path.display(),
+                        id.row_group,
+                        run.row_groups[0].input,
+                        run.row_groups[0].row_group,
+                        inputs.file_level.schema.column(c).path().string(),
+                        chunk.codec,
+                        theirs,
+                    )));
+                }
                 if let Err(codec) = output_codec(chunk.codec, requested) {
                     return Err(Error::Usage(format!(
                         "input {} ({}), row group {}, must be re-encoded to resize its row \
@@ -211,13 +238,14 @@ pub struct RunBudget {
 /// assembled, and its compressed copy.
 const PER_THREAD: u64 = 2 * DEFAULT_PAGE_SIZE as u64;
 
-/// How decode run `run` spends `limits`:
+/// How decode run `run` spends `limits`, with `blooms` the bytes its writers' bloom filters may
+/// hold ([`ResizeSetup::bloom_memory`]):
 /// - decoding holds `3P`, with `P` the run's largest page bound, and the encoder of the column
 ///   that page is in may hold the value again, encoded and compressed: `2P` more;
 /// - each of the `n` leaf column writers holds, for its row group, a page being filled, a
 ///   dictionary, a spill buffer and its codec's state:
 ///   `H = page limit + dictionary page limit + spill buffer + codec memory`;
-/// - what is left, `R = budget − 5P − n·H`, goes first to the batch, `S = min(BATCH_MAX, R /
+/// - what is left, `R = budget − 5P − n·H − blooms`, goes first to the batch, `S = min(BATCH_MAX, R /
 ///   4)`, which counts twice (the Arrow arrays, and the levels computed from them), and the
 ///   rest to threads, `2 × page limit` each: `T = clamp((R − 2S) / (2 × page limit), 1,
 ///   --threads or the CPU quota)`.
@@ -226,6 +254,7 @@ pub fn run_budget(
     run: &DecodeRun,
     options: &Options,
     limits: &Limits,
+    blooms: u64,
 ) -> RunBudget {
     let requested = options.compression.map(|c| c.codec);
     let mut largest_page = 0u64;
@@ -246,7 +275,8 @@ pub fn run_budget(
         + codec;
     let fixed = largest_page
         .saturating_mul(5)
-        .saturating_add(leaves.saturating_mul(per_column));
+        .saturating_add(leaves.saturating_mul(per_column))
+        .saturating_add(blooms);
     let rest = limits.memory_budget.saturating_sub(fixed);
     let batch_bytes = (rest / 4).min(BATCH_MAX);
     let threads = usize::try_from((rest - 2 * batch_bytes) / PER_THREAD)
@@ -344,8 +374,23 @@ pub fn normalize(
     for (r, run) in classification.decode_runs.iter().enumerate() {
         stop.check()?;
         let started = Instant::now();
-        let budget = run_budget(inputs, run, options, limits);
-        let s = stage_run(inputs, r, run, options, staging_dir, &budget, temps, stop)?;
+        let setup = match run.kind {
+            DecodeKind::Resize { .. } => Some(resize_setup(inputs, run, options)?),
+            DecodeKind::Recompress => None,
+        };
+        let blooms = setup.as_ref().map_or(0, |s| s.bloom_memory);
+        let budget = run_budget(inputs, run, options, limits, blooms);
+        let s = stage_run(
+            inputs,
+            r,
+            run,
+            setup.as_ref(),
+            options,
+            staging_dir,
+            &budget,
+            temps,
+            stop,
+        )?;
         progress(&Staged {
             run: r,
             runs,
@@ -388,16 +433,120 @@ fn arrow_read_error(label: &str, path: &Path, what: &str, e: ArrowError) -> Erro
     }
 }
 
-/// The settings staged row group `rg` (of an input written with file-metadata `version`) is
-/// written with: its chunks', with each chunk's output codec.
-fn row_group_settings(
-    rg: &RowGroupSummary,
-    version: i32,
-    options: &Options,
-) -> Result<RowGroupSettings> {
+/// An input open for decoding: its file and footer, checked against its planning summary.
+struct OpenInput {
+    index: usize,
+    file: File,
+    metadata: ArrowReaderMetadata,
+    label: String,
+}
+
+impl OpenInput {
+    /// Opens input `i`, and refuses it (exit 3) if its size or row-group count is not what was
+    /// planned.
+    fn open(inputs: &Inputs, i: usize) -> Result<Self> {
+        let input = &inputs.files[i];
+        let label = format!("input {i} ({})", input.path.display());
+        let file = File::open(&input.path).map_err(|e| Error::io("can't open", &input.path, e))?;
+        let bytes = file
+            .metadata()
+            .map_err(|e| Error::io("can't stat", &input.path, e))?
+            .len();
+        if bytes != input.bytes {
+            return Err(changed(
+                &label,
+                format!("it is {bytes} bytes, not {}", input.bytes),
+            ));
+        }
+        let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
+            .map_err(|e| read_error(&label, &input.path, "its footer can't be read", e))?;
+        if metadata.metadata().num_row_groups() != input.row_groups.len() {
+            return Err(changed(
+                &label,
+                format!(
+                    "it has {} row groups, not {}",
+                    metadata.metadata().num_row_groups(),
+                    input.row_groups.len()
+                ),
+            ));
+        }
+        Ok(OpenInput {
+            index: i,
+            file,
+            metadata,
+            label,
+        })
+    }
+
+    /// Opens input `i` in `slot` unless it is open there already, closing the one that is.
+    fn reuse<'a>(slot: &'a mut Option<OpenInput>, inputs: &Inputs, i: usize) -> Result<&'a Self> {
+        if slot.as_ref().is_none_or(|o| o.index != i) {
+            *slot = None;
+            *slot = Some(OpenInput::open(inputs, i)?);
+        }
+        Ok(slot.as_ref().expect("just opened"))
+    }
+
+    /// The batches of its row group `id.row_group`, decoded in batches of about
+    /// `batch_bytes`. Refuses it if the row group's rows are not those planned.
+    fn batches(
+        &self,
+        inputs: &Inputs,
+        id: RowGroupId,
+        batch_bytes: u64,
+    ) -> Result<impl Iterator<Item = Result<RecordBatch>> + use<>> {
+        let summary = inputs.row_group(id);
+        let path = &inputs.files[self.index].path;
+        let rg = self.metadata.metadata().row_group(id.row_group);
+        if u64::try_from(rg.num_rows()).ok() != Some(summary.rows) {
+            return Err(changed(
+                &self.label,
+                format!(
+                    "row group {} has {} rows, not {}",
+                    id.row_group,
+                    rg.num_rows(),
+                    summary.rows
+                ),
+            ));
+        }
+        let batch = rows_per_batch(summary.rows, summary.decoded_bytes(), batch_bytes);
+        let what = format!("row group {} can't be decoded", id.row_group);
+        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
+            self.file
+                .try_clone()
+                .map_err(|e| Error::io("can't open", path, e))?,
+            self.metadata.clone(),
+        )
+        .with_row_groups(vec![id.row_group])
+        .with_batch_size(batch)
+        .build()
+        .map_err(|e| read_error(&self.label, path, &what, e))?;
+        let (label, path) = (self.label.clone(), path.clone());
+        Ok(reader.map(move |b| b.map_err(|e| arrow_read_error(&label, &path, &what, e))))
+    }
+}
+
+/// The error for an input that is not what was planned.
+fn changed(label: &str, what: String) -> Error {
+    Error::Refused(format!(
+        "{label} has changed since its footer was read: {what}"
+    ))
+}
+
+/// The writer version of row groups re-encoded from `sources`: data pages v2 only if every
+/// source file's version is 2.
+fn writer_version(inputs: &Inputs, sources: &[RowGroupId]) -> WriterVersion {
+    if sources.iter().all(|id| inputs.files[id.input].version >= 2) {
+        WriterVersion::PARQUET_2_0
+    } else {
+        WriterVersion::PARQUET_1_0
+    }
+}
+
+/// The output codec of each of `rg`'s chunks.
+fn codecs(rg: &RowGroupSummary, options: &Options) -> Result<Vec<Compression>> {
     let requested = options.compression.map(|c| c.codec);
-    let codecs = rg
-        .chunks
+    rg.chunks
         .iter()
         .map(|c| {
             output_codec(c.codec, requested).map_err(|codec| {
@@ -406,15 +555,132 @@ fn row_group_settings(
                 ))
             })
         })
-        .collect::<Result<_>>()?;
+        .collect()
+}
+
+/// The settings a row group re-encoded one to one from `id` is written with: its source
+/// chunks', with each chunk's output codec, and no bloom filter built (the source's is
+/// carried).
+fn recompress_settings(
+    inputs: &Inputs,
+    id: RowGroupId,
+    options: &Options,
+) -> Result<RowGroupSettings> {
+    let rg = inputs.row_group(id);
     Ok(RowGroupSettings {
         columns: rg.chunks.iter().map(|c| c.settings).collect(),
-        codecs,
-        writer_version: if version >= 2 {
-            WriterVersion::PARQUET_2_0
-        } else {
-            WriterVersion::PARQUET_1_0
+        codecs: codecs(rg, options)?,
+        blooms: vec![None; rg.chunks.len()],
+        writer_version: writer_version(inputs, &[id]),
+    })
+}
+
+/// The false-positive probability the writer folds a resized chunk's bloom filter to when its
+/// size comes from its sources': low enough that only a filter its values fill very sparsely
+/// is folded below that size (`docs/spec.md`, "Metadata").
+pub const SOURCE_SIZED_FOLD_FPP: f64 = 1e-12;
+
+/// What a resize run is written with, decided before any of its rows is.
+#[derive(Debug, Clone)]
+pub struct ResizeSetup {
+    /// Every row group's settings: [`settings::merge`] of the run's source chunks per column,
+    /// and the bloom filter the writer builds where any source chunk has one.
+    pub settings: RowGroupSettings,
+    /// Per source row group of the run, per column, its bloom filter's bitset bytes.
+    pub bitsets: Vec<Vec<Option<u64>>>,
+    /// Whether bloom filters are sized from the sources' (no `--bloom-fpp` or `--bloom-ndv`).
+    pub from_sources: bool,
+    /// What the writers' bloom filters may hold at once: each built filter, and a folded copy.
+    pub bloom_memory: u64,
+}
+
+/// Decides how resize run `run` is written. Reads the header of every source chunk's bloom
+/// filter, input by input in order, if any has one.
+pub fn resize_setup(inputs: &Inputs, run: &DecodeRun, options: &Options) -> Result<ResizeSetup> {
+    let rgs: Vec<&RowGroupSummary> = run
+        .row_groups
+        .iter()
+        .map(|&id| inputs.row_group(id))
+        .collect();
+    let n = inputs.file_level.schema.num_columns();
+    let columns: Vec<ChunkSettings> = (0..n)
+        .map(|c| {
+            settings::merge(
+                &rgs.iter()
+                    .map(|rg| rg.chunks[c].settings)
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    let mut bitsets = vec![vec![None; n]; rgs.len()];
+    if columns.iter().any(|c| c.bloom_filter) {
+        let mut open: Option<(usize, File, u64)> = None;
+        for (k, &id) in run.row_groups.iter().enumerate() {
+            let input = &inputs.files[id.input];
+            if open.as_ref().is_none_or(|(i, _, _)| *i != id.input) {
+                // One input open at a time.
+                drop(open.take());
+                let file =
+                    File::open(&input.path).map_err(|e| Error::io("can't open", &input.path, e))?;
+                open = Some((id.input, file, input.bytes));
+            }
+            let (_, file, len) = open.as_ref().expect("just opened");
+            for (c, chunk) in rgs[k].chunks.iter().enumerate() {
+                let Some(offset) = chunk.bloom_offset else {
+                    continue;
+                };
+                let bytes = resize::bitset_bytes_at(file, offset, *len).map_err(|e| match e {
+                    resize::BloomError::Io(e) => Error::io("can't read", &input.path, e),
+                    resize::BloomError::Corrupt(why) => Error::Refused(format!(
+                        "input {} ({}), row group {}, column `{}`: {why}",
+                        id.input,
+                        input.path.display(),
+                        id.row_group,
+                        inputs.file_level.schema.column(c).path().string()
+                    )),
+                })?;
+                bitsets[k][c] = Some(bytes);
+            }
+        }
+    }
+    let from_sources = options.bloom.fpp.is_none() && options.bloom.ndv.is_none();
+    let mut bloom_memory = 0u64;
+    let blooms = columns
+        .iter()
+        .enumerate()
+        .map(|(c, s)| {
+            if !s.bloom_filter {
+                return None;
+            }
+            let props = if from_sources {
+                let total: u128 = bitsets.iter().filter_map(|b| b[c]).map(u128::from).sum();
+                let cap = resize::bitset_bytes(total);
+                BloomProps {
+                    ndv: resize::ndv_for_bytes(cap, SOURCE_SIZED_FOLD_FPP),
+                    fpp: SOURCE_SIZED_FOLD_FPP,
+                }
+            } else {
+                let values: u64 = rgs.iter().map(|rg| rg.chunks[c].values).sum();
+                BloomProps {
+                    ndv: options.bloom.ndv.unwrap_or(values).max(1),
+                    fpp: options.bloom.fpp.unwrap_or(DEFAULT_BLOOM_FILTER_FPP),
+                }
+            };
+            let bytes = resize::ndv_fpp_bytes(props.ndv, props.fpp) as u64;
+            bloom_memory = bloom_memory.saturating_add(bytes.saturating_mul(2));
+            Some(props)
+        })
+        .collect();
+    Ok(ResizeSetup {
+        settings: RowGroupSettings {
+            columns,
+            codecs: codecs(rgs[0], options)?,
+            blooms,
+            writer_version: writer_version(inputs, &run.row_groups),
         },
+        bitsets,
+        from_sources,
+        bloom_memory,
     })
 }
 
@@ -424,40 +690,17 @@ fn stage_run(
     inputs: &Inputs,
     r: usize,
     run: &DecodeRun,
+    setup: Option<&ResizeSetup>,
     options: &Options,
     staging_dir: &Path,
     budget: &RunBudget,
     temps: &mut TempFiles,
     stop: &Stop,
 ) -> Result<StagedRun> {
-    let DecodeKind::Recompress = run.kind else {
-        return Err(Error::NotImplemented("row-group resizing (pass 1)"));
-    };
-    let i = run.row_groups[0].input;
-    let input = &inputs.files[i];
-    let label = format!("input {i} ({})", input.path.display());
-    let changed = |what: String| {
-        Error::Refused(format!(
-            "{label} has changed since its footer was read: {what}"
-        ))
-    };
-    let file = File::open(&input.path).map_err(|e| Error::io("can't open", &input.path, e))?;
-    let bytes = file
-        .metadata()
-        .map_err(|e| Error::io("can't stat", &input.path, e))?
-        .len();
-    if bytes != input.bytes {
-        return Err(changed(format!("it is {bytes} bytes, not {}", input.bytes)));
-    }
-    let metadata = ArrowReaderMetadata::load(&file, ArrowReaderOptions::new())
-        .map_err(|e| read_error(&label, &input.path, "its footer can't be read", e))?;
-    if metadata.metadata().num_row_groups() != input.row_groups.len() {
-        return Err(changed(format!(
-            "it has {} row groups, not {}",
-            metadata.metadata().num_row_groups(),
-            input.row_groups.len()
-        )));
-    }
+    let first = run.row_groups[0].input;
+    let mut open = Some(OpenInput::open(inputs, first)?);
+    let label = open.as_ref().expect("opened").label.clone();
+    let arrow_schema = open.as_ref().expect("opened").metadata.schema().clone();
 
     let path = staging_path(staging_dir, r);
     let out = temps.create(&path)?;
@@ -474,82 +717,102 @@ fn stage_run(
         out,
         &path,
         inputs.file_level.schema.clone(),
-        metadata.schema().clone(),
+        arrow_schema.clone(),
         properties,
         staging_dir,
         budget.threads,
         stop,
     )?;
-    let mut units = Vec::with_capacity(run.row_groups.len());
-    let mut all_offset_indexes = true;
-    for &id in &run.row_groups {
-        stop.check()?;
-        let summary = inputs.row_group(id);
-        let rg = metadata.metadata().row_group(id.row_group);
-        if u64::try_from(rg.num_rows()).ok() != Some(summary.rows) {
-            return Err(changed(format!(
-                "row group {} has {} rows, not {}",
-                id.row_group,
-                rg.num_rows(),
-                summary.rows
-            )));
-        }
-        let settings = row_group_settings(summary, input.version, options)?;
-        all_offset_indexes &= settings.columns.iter().all(|c| c.offset_index);
-        let blooms = settings
-            .columns
-            .iter()
-            .map(|c| c.bloom_filter)
-            .collect::<Vec<_>>();
-        writer.begin(settings)?;
-        let batch = rows_per_batch(summary.rows, summary.decoded_bytes(), budget.batch_bytes);
-        let what = format!("row group {} can't be decoded", id.row_group);
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            file.try_clone()
-                .map_err(|e| Error::io("can't open", &input.path, e))?,
-            metadata.clone(),
-        )
-        .with_row_groups(vec![id.row_group])
-        .with_batch_size(batch)
-        .build()
-        .map_err(|e| read_error(&label, &input.path, &what, e))?;
-        for batch in reader {
-            stop.check()?;
-            let batch = batch.map_err(|e| arrow_read_error(&label, &input.path, &what, e))?;
-            writer.write(&batch)?;
-        }
-        let bloom_filters = blooms
-            .iter()
-            .enumerate()
-            .map(|(c, &has)| {
-                if !has {
-                    return Ok(None);
+    let mut staged = Staging {
+        inputs,
+        path: &path,
+        units: Vec::new(),
+    };
+    match (run.kind, setup) {
+        (DecodeKind::Recompress, _) => {
+            for &id in &run.row_groups {
+                stop.check()?;
+                let input = OpenInput::reuse(&mut open, inputs, id.input)?;
+                let settings = recompress_settings(inputs, id, options)?;
+                writer.begin(&settings)?;
+                for batch in input.batches(inputs, id, budget.batch_bytes)? {
+                    stop.check()?;
+                    writer.write(&batch?)?;
                 }
-                Sbbf::read_from_column_chunk(rg.column(c), &file).map_err(|e| {
-                    Error::Refused(format!(
-                        "{label}, row group {}, column `{}`: its bloom filter can't be read: {e}",
-                        id.row_group,
-                        rg.column(c).column_path().string()
-                    ))
-                })
-            })
-            .collect::<Result<Vec<_>>>()?;
-        let written = writer.end(bloom_filters)?;
-        units.push(staged_unit(inputs, id, summary, &written, &path)?);
+                let rg = input.metadata.metadata().row_group(id.row_group);
+                let trims = settings
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .map(|(c, s)| {
+                        let bloom = if s.bloom_filter {
+                            match Sbbf::read_from_column_chunk(rg.column(c), &input.file) {
+                                Ok(Some(f)) => Bloom::Carry(f),
+                                Ok(None) => Bloom::None,
+                                Err(e) => {
+                                    return Err(Error::Refused(format!(
+                                        "{}, row group {}, column `{}`: its bloom filter can't \
+                                         be read: {e}",
+                                        input.label,
+                                        id.row_group,
+                                        rg.column(c).column_path().string()
+                                    )));
+                                }
+                            }
+                        } else {
+                            Bloom::None
+                        };
+                        Ok(ChunkTrim {
+                            statistics: true,
+                            column_index: s.statistics == EnabledStatistics::Page,
+                            offset_index: s.offset_index,
+                            bloom,
+                        })
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let offset_indexes = trims.iter().all(|t| t.offset_index);
+                let written = writer.end(trims)?;
+                staged.push(
+                    vec![id],
+                    inputs.row_group(id).rows,
+                    &written,
+                    false,
+                    offset_indexes,
+                )?;
+            }
+        }
+        (DecodeKind::Resize { row_groups: count }, Some(setup)) => {
+            stage_resized(
+                inputs,
+                run,
+                count,
+                setup,
+                options,
+                &arrow_schema,
+                &mut open,
+                &mut writer,
+                &mut staged,
+                budget,
+                stop,
+            )?;
+        }
+        (DecodeKind::Resize { .. }, None) => unreachable!("a resize run is set up first"),
     }
+    drop(open);
+    let units = staged.units;
     let (digest, bytes) = writer.finish()?;
-    drop(file);
 
-    let staged = hash_staging(&path, &label, budget.batch_bytes, stop)?;
+    let hashed = hash_staging(&path, &label, budget.batch_bytes, stop)?;
     check_values(
         digest,
-        staged,
+        hashed,
         &format!(
             "the values staged in {} from {label}, row groups {}",
             path.display(),
             describe_row_groups(&run.row_groups)
         ),
     )?;
+    let all_offset_indexes = units.iter().all(|u| u.offset_indexes);
     let source = SourceFile {
         path: path.clone(),
         label: format!("staging file {} (of {label})", path.display()),
@@ -563,9 +826,303 @@ fn stage_run(
     };
     Ok(StagedRun {
         path,
-        units,
+        units: units.into_iter().map(|u| u.unit).collect(),
         source,
     })
+}
+
+/// A resize run's rows, cut into row groups ([`resize`]): decoded input by input, one open at
+/// a time, measured and compared row by row, and written in slices between the cuts.
+#[allow(clippy::too_many_arguments)]
+fn stage_resized(
+    inputs: &Inputs,
+    run: &DecodeRun,
+    count: u64,
+    setup: &ResizeSetup,
+    options: &Options,
+    arrow_schema: &arrow_schema::SchemaRef,
+    open: &mut Option<OpenInput>,
+    writer: &mut StagingWriter,
+    staged: &mut Staging,
+    budget: &RunBudget,
+    stop: &Stop,
+) -> Result<()> {
+    let bounds = options
+        .row_group_size
+        .expect("a resize run is planned only with resizing on");
+    let total: u64 = run
+        .row_groups
+        .iter()
+        .map(|&id| inputs.row_group(id).uncompressed_bytes)
+        .fold(0, u64::saturating_add);
+    let sizer = RowSizer::new(arrow_schema.fields(), &inputs.file_level.schema)
+        .map_err(|why| Error::Refused(format!("the inputs can't be resized: {why}")))?;
+    let keys = inputs
+        .order
+        .as_ref()
+        .map(|o| SortKeys::new(o.first(), arrow_schema.fields()))
+        .transpose()
+        .map_err(|why| Error::Refused(format!("the inputs can't be resized: {why}")))?;
+    let mut cutter = Cutter::new(total, count, bounds.min, bounds.max);
+    // The open row group's sources: positions in the run, and rows of each.
+    let mut group: Vec<(usize, u64)> = Vec::new();
+    // The first sort column's value in the row before.
+    let mut previous: Option<Key<'static>> = None;
+    let end = |writer: &mut StagingWriter,
+               staged: &mut Staging,
+               group: &mut Vec<(usize, u64)>,
+               held: bool|
+     -> Result<()> {
+        let trims = resized_trims(inputs, run, setup, group);
+        let offset_indexes = trims.iter().all(|t| t.offset_index);
+        let written = writer.end(trims)?;
+        let rows = group.iter().map(|&(_, r)| r).sum();
+        let sources = group.iter().map(|&(k, _)| run.row_groups[k]).collect();
+        group.clear();
+        staged.push(sources, rows, &written, held, offset_indexes)
+    };
+    for (k, &id) in run.row_groups.iter().enumerate() {
+        stop.check()?;
+        let input = OpenInput::reuse(open, inputs, id.input)?;
+        let summary = inputs.row_group(id);
+        let mut scale = Scale::new(summary.uncompressed_bytes, summary.plain_bytes());
+        for batch in input.batches(inputs, id, budget.batch_bytes)? {
+            stop.check()?;
+            let batch = batch?;
+            let n = batch.num_rows();
+            if n == 0 {
+                continue;
+            }
+            let sizes = sizer.sizes(&batch);
+            let column = keys.as_ref().map(|k| (k, k.column(&batch)));
+            let mut start = 0;
+            for (i, &size) in sizes.iter().enumerate() {
+                let eligible = match &column {
+                    None => true,
+                    Some((k, col)) => {
+                        let here = col.key(i);
+                        let ord = if i > 0 {
+                            Some(k.boundary(&col.key(i - 1), &here))
+                        } else {
+                            previous.as_ref().map(|p| k.boundary(p, &here))
+                        };
+                        match ord {
+                            Some(Some(Ordering::Less)) => true,
+                            Some(Some(Ordering::Greater)) => {
+                                return Err(Error::Refused(format!(
+                                    "{}, row group {}: sort column `{}` decreases between two \
+                                     rows, so the rows are not in the declared order and can't \
+                                     be resized in it; pass --no-sort-order, or the order they \
+                                     are in with --sort-column",
+                                    input.label,
+                                    id.row_group,
+                                    inputs
+                                        .order
+                                        .as_ref()
+                                        .expect("keys need an order")
+                                        .first()
+                                        .path()
+                                )));
+                            }
+                            _ => false,
+                        }
+                    }
+                };
+                if let Some(held) = cutter.row(scale.next(size), eligible) {
+                    if i > start {
+                        write_slice(writer, setup, &batch, start, i)?;
+                        add_rows(&mut group, k, (i - start) as u64);
+                    }
+                    end(writer, staged, &mut group, held)?;
+                    start = i;
+                }
+            }
+            write_slice(writer, setup, &batch, start, n)?;
+            add_rows(&mut group, k, (n - start) as u64);
+            previous = column.map(|(_, col)| col.key(n - 1).into_owned());
+        }
+    }
+    if !group.is_empty() {
+        end(writer, staged, &mut group, cutter.held())?;
+    }
+    // Every boundary placed inside the run is a strict increase of the first sort column, as
+    // the staged row groups' own statistics show.
+    if let Some(order) = &inputs.order {
+        let column = order.first();
+        for (j, pair) in staged.units.windows(2).enumerate() {
+            let (a, b) = (&pair[0].unit, &pair[1].unit);
+            let (Some(x), Some(y)) = (&a.sort, &b.sort) else {
+                continue;
+            };
+            if !column.strictly_before(x, y) {
+                return Err(Error::Verification(format!(
+                    "staging file {}: row groups {j} and {} are cut where sort column `{}` \
+                     doesn't strictly increase: {} ends at {} and {} starts at {}",
+                    staged.path.display(),
+                    j + 1,
+                    column.path(),
+                    j,
+                    column.render(column.last(x)),
+                    j + 1,
+                    column.render(column.first(y)),
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Writes rows `start..end` of `batch` into the open row group, beginning one if none is.
+fn write_slice(
+    writer: &mut StagingWriter,
+    setup: &ResizeSetup,
+    batch: &RecordBatch,
+    start: usize,
+    end: usize,
+) -> Result<()> {
+    if start >= end {
+        return Ok(());
+    }
+    if !writer.is_open() {
+        writer.begin(&setup.settings)?;
+    }
+    writer.write(&batch.slice(start, end - start))
+}
+
+/// Adds `rows` rows of the run's source row group `k` to `group`.
+fn add_rows(group: &mut Vec<(usize, u64)>, k: usize, rows: u64) {
+    if rows == 0 {
+        return;
+    }
+    match group.last_mut() {
+        Some((last, r)) if *last == k => *r += rows,
+        _ => group.push((k, rows)),
+    }
+}
+
+/// What each chunk of a resized row group holding `group`'s rows keeps: a feature only if every
+/// source chunk it holds rows of has it; a bloom filter sized from theirs ([`ResizeSetup`]).
+fn resized_trims(
+    inputs: &Inputs,
+    run: &DecodeRun,
+    setup: &ResizeSetup,
+    group: &[(usize, u64)],
+) -> Vec<ChunkTrim> {
+    (0..setup.settings.columns.len())
+        .map(|c| {
+            let all = |f: &dyn Fn(&ChunkSettings) -> bool| {
+                group
+                    .iter()
+                    .all(|&(k, _)| f(&inputs.row_group(run.row_groups[k]).chunks[c].settings))
+            };
+            let bloom = if setup.settings.blooms[c].is_some() && all(&|s| s.bloom_filter) {
+                let max_bytes = setup.from_sources.then(|| {
+                    let share: u128 = group
+                        .iter()
+                        .map(|&(k, rows)| {
+                            let bitset = u128::from(setup.bitsets[k][c].unwrap_or(0));
+                            let of = u128::from(inputs.row_group(run.row_groups[k]).rows.max(1));
+                            bitset * u128::from(rows) / of
+                        })
+                        .sum();
+                    resize::bitset_bytes(share)
+                });
+                Bloom::Built { max_bytes }
+            } else {
+                Bloom::None
+            };
+            ChunkTrim {
+                statistics: all(&|s| s.statistics != EnabledStatistics::None),
+                column_index: all(&|s| s.statistics == EnabledStatistics::Page),
+                offset_index: all(&|s| s.offset_index),
+                bloom,
+            }
+        })
+        .collect()
+}
+
+/// The row groups a decode run has staged so far.
+struct Staging<'a> {
+    inputs: &'a Inputs,
+    path: &'a Path,
+    units: Vec<StagedRowGroup>,
+}
+
+/// A staged row group: the unit `write` plans with, and whether every chunk has an offset
+/// index.
+struct StagedRowGroup {
+    unit: StagedUnit,
+    offset_indexes: bool,
+}
+
+impl Staging<'_> {
+    /// Records staged row group `written`, holding `rows` rows of `sources`, as a unit for
+    /// re-planning; `tie_held` says whether a tie held it open, and `offset_indexes` whether
+    /// every chunk kept its offset index. Fails verification if its rows aren't those, if it
+    /// doesn't declare the order in force, or, with one, if its first sort column has no usable
+    /// statistics.
+    fn push(
+        &mut self,
+        sources: Vec<RowGroupId>,
+        rows: u64,
+        written: &RowGroupMetaData,
+        tie_held: bool,
+        offset_indexes: bool,
+    ) -> Result<()> {
+        let index = self.units.len();
+        let fail = |what: String| {
+            Error::Verification(format!(
+                "staging file {}, row group {index} (from input {}, row group {}): {what}",
+                self.path.display(),
+                sources[0].input,
+                sources[0].row_group
+            ))
+        };
+        let written_rows = u64::try_from(written.num_rows()).unwrap_or(0);
+        if written_rows != rows {
+            return Err(fail(format!("has {written_rows} rows, not {rows}")));
+        }
+        let declared = self.inputs.order.as_ref().map(|o| o.sorting_columns());
+        if written.sorting_columns() != declared.as_ref() {
+            return Err(fail(format!(
+                "declares sorting_columns {:?}, not {declared:?}",
+                written.sorting_columns()
+            )));
+        }
+        let sort = match &self.inputs.order {
+            Some(order) => {
+                let column = order.first();
+                Some(
+                    column
+                        .bounds(written.column(column.leaf()).statistics())
+                        .map_err(|p| fail(format!("sort column `{}` {p}", column.path())))?,
+                )
+            }
+            None => None,
+        };
+        let max_page = sources
+            .iter()
+            .map(|&id| page_bound(self.inputs.row_group(id)))
+            .max()
+            .unwrap_or(0);
+        self.units.push(StagedRowGroup {
+            unit: StagedUnit {
+                bytes: written
+                    .columns()
+                    .iter()
+                    .map(|c| u64::try_from(c.compressed_size()).unwrap_or(0))
+                    .sum(),
+                uncompressed_bytes: u64::try_from(written.total_byte_size()).unwrap_or(0),
+                rows,
+                sources,
+                sort,
+                max_page,
+                tie_held,
+            },
+            offset_indexes,
+        });
+        Ok(())
+    }
 }
 
 /// Fails verification (exit 4) unless `staged`, the value hash of what was decoded from a
@@ -588,53 +1145,6 @@ fn describe_row_groups(ids: &[RowGroupId]) -> String {
         (Some(a), Some(b)) => format!("{}–{}", a.row_group, b.row_group),
         _ => String::new(),
     }
-}
-
-/// What staged row group `written` (re-encoded one to one from `source`, row group `id`) is, as
-/// a unit for re-planning. Fails verification if its rows aren't its source's, or, with an
-/// order in force, if its first sort column has no usable statistics.
-fn staged_unit(
-    inputs: &Inputs,
-    id: RowGroupId,
-    source: &RowGroupSummary,
-    written: &RowGroupMetaData,
-    path: &Path,
-) -> Result<StagedUnit> {
-    let fail = |what: String| {
-        Error::Verification(format!(
-            "staging file {}, the row group from input {}, row group {}: {what}",
-            path.display(),
-            id.input,
-            id.row_group
-        ))
-    };
-    let rows = u64::try_from(written.num_rows()).unwrap_or(0);
-    if rows != source.rows {
-        return Err(fail(format!("has {rows} rows, not {}", source.rows)));
-    }
-    let sort = match &inputs.order {
-        Some(order) => {
-            let column = order.first();
-            Some(
-                column
-                    .bounds(written.column(column.leaf()).statistics())
-                    .map_err(|p| fail(format!("sort column `{}` {p}", column.path())))?,
-            )
-        }
-        None => None,
-    };
-    Ok(StagedUnit {
-        bytes: written
-            .columns()
-            .iter()
-            .map(|c| u64::try_from(c.compressed_size()).unwrap_or(0))
-            .sum(),
-        uncompressed_bytes: u64::try_from(written.total_byte_size()).unwrap_or(0),
-        rows,
-        sources: vec![id],
-        sort,
-        max_page: page_bound(source),
-    })
 }
 
 /// Decodes the staging file at `path` and hashes its values, as pass 1 hashed the input's.

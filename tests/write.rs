@@ -694,22 +694,24 @@ fn empty_inputs_write_nothing() {
 }
 
 #[test]
-fn a_plan_that_resizes_is_not_implemented_and_writes_nothing() {
+fn a_plan_that_resizes_writes_its_row_groups_and_verifies() {
     let fx = Fixture::new();
     let a = fx.write("a.parquet", sorted().row_group(events(&ts(0, 10), 0)));
     let out = fx.path("out");
     std::fs::create_dir(&out).unwrap();
-    let err = run(
+    // Far below the row group's size: it is split, one row per row group.
+    let m = run(
         &options(
             &out,
             &["--row-group-target", "4B", "--row-group-min", "1"],
-            &[a],
+            std::slice::from_ref(&a),
         ),
         &Stop::new(),
         &mut |_| {},
     )
-    .unwrap_err();
-    assert!(matches!(err, Error::NotImplemented(_)), "{err}");
-    assert_eq!(err.exit_code(), 1);
-    assert!(listing(&out).is_empty());
+    .unwrap();
+    assert_eq!(m.outputs.len(), 1);
+    assert_eq!(m.outputs[0].row_groups, 10);
+    let paths = output_paths(&out, &m);
+    assert_eq!(rows(&paths), rows(&[a]));
 }

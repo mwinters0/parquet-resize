@@ -22,6 +22,15 @@ pub struct PageWalk {
     pub pages: usize,
 }
 
+/// Why a chunk's page headers couldn't be walked.
+#[derive(Debug)]
+pub enum PageError {
+    /// Reading the file failed (exit 5).
+    Io(std::io::Error),
+    /// A header is corrupt, or the pages don't fill the chunk (exit 3); says why.
+    Corrupt(String),
+}
+
 /// A page header's sizes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Header {
@@ -35,11 +44,15 @@ struct Header {
 /// it) is read again with more.
 const FIRST_READ: u64 = 256;
 
-/// Walks the page headers of `column`, a chunk of `file`, and returns its largest page. Fails,
-/// saying why, if a header can't be read or the pages don't fill the chunk exactly.
-pub fn largest_page(file: &File, column: &ColumnChunkMetaData) -> Result<PageWalk, String> {
+/// Walks the page headers of `column`, a chunk of `file`, and returns its largest page. Fails
+/// if the file can't be read, or, saying why, if a header is corrupt or the pages don't fill the
+/// chunk exactly.
+pub fn largest_page(file: &File, column: &ColumnChunkMetaData) -> Result<PageWalk, PageError> {
+    let corrupt = |why: String| PageError::Corrupt(why);
     let (start, len) = column.byte_range();
-    let end = start.checked_add(len).ok_or("its byte range overflows")?;
+    let end = start
+        .checked_add(len)
+        .ok_or_else(|| corrupt("its byte range overflows".into()))?;
     let mut at = start;
     let mut walk = PageWalk {
         largest: 0,
@@ -51,24 +64,27 @@ pub fn largest_page(file: &File, column: &ColumnChunkMetaData) -> Result<PageWal
         let mut want = FIRST_READ.min(left);
         let header = loop {
             buf.resize(want as usize, 0);
-            file.read_exact_at(&mut buf, at)
-                .map_err(|e| format!("can't read the page header at offset {at}: {e}"))?;
+            file.read_exact_at(&mut buf, at).map_err(PageError::Io)?;
             match parse_header(&buf) {
                 Ok(h) => break h,
                 Err(ThriftError::Truncated) if want < left => want = (want * 4).min(left),
-                Err(e) => return Err(format!("the page header at offset {at} is corrupt: {e}")),
+                Err(e) => {
+                    return Err(corrupt(format!(
+                        "the page header at offset {at} is corrupt: {e}"
+                    )));
+                }
             }
         };
         walk.largest = walk.largest.max(header.uncompressed);
         walk.pages += 1;
         at = at
             .checked_add(header.len + header.compressed)
-            .ok_or("a page size overflows")?;
+            .ok_or_else(|| corrupt("a page size overflows".into()))?;
     }
     if at != end {
-        return Err(format!(
+        return Err(corrupt(format!(
             "its pages run to offset {at}, past the chunk's end at {end}"
-        ));
+        )));
     }
     Ok(walk)
 }

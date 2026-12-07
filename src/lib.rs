@@ -57,6 +57,14 @@ pub fn run(options: &Options) -> Result<()> {
 
     let plan = plan::Plan::estimate(&inputs, options);
     normalize::check_codecs(&inputs, &plan.classification, options)?;
+    // `write` refuses inputs whose column orders it can't write; `plan` refuses them too.
+    if plan
+        .outputs
+        .iter()
+        .any(|o| matches!(o.kind, plan::OutputKind::Rewritten { .. }))
+    {
+        assemble::OutputMetadata::new(&inputs)?;
+    }
     for w in &plan.warnings {
         eprintln!("parquet-resize: warning: {}", w.detail);
     }

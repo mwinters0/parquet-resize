@@ -6,8 +6,7 @@
 //!
 //! Every file the run creates is tracked by a [`TempFiles`], so an error or a stop removes them
 //! all, and nothing has a final name until every output is verified. A staging file is removed
-//! as soon as pass 2 has copied its last row group. Row-group resizing is not implemented yet:
-//! a plan that needs it is refused before anything is touched.
+//! as soon as pass 2 has copied its last row group.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
@@ -21,7 +20,7 @@ use crate::limits::Limits;
 use crate::manifest::{How, Manifest};
 use crate::normalize::{self, Staged};
 use crate::options::{Options, WriteOptions};
-use crate::plan::{DecodeKind, OutputKind, Plan, UnitSource, union};
+use crate::plan::{OutputKind, Plan, UnitSource, union};
 use crate::signals::Stop;
 use crate::sort::Bounds;
 use crate::verify::{check_order, verify_kept, verify_rewritten};
@@ -88,12 +87,6 @@ pub fn write(
     progress: &mut dyn FnMut(&Event),
 ) -> Result<Manifest> {
     let decode_runs = &plan.classification.decode_runs;
-    if decode_runs
-        .iter()
-        .any(|r| matches!(r.kind, DecodeKind::Resize { .. }))
-    {
-        return Err(Error::NotImplemented("row-group resizing (pass 1)"));
-    }
     normalize::check_codecs(inputs, &plan.classification, options)?;
     if plan.outputs.is_empty() {
         return Ok(Manifest::from_plan(plan, inputs, options, limits));

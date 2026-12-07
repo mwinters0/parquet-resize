@@ -1,8 +1,9 @@
 //! Encoding decoded batches into a staging file (`docs/spec.md`, "Re-encoding", "Memory and
 //! threads"): a [`StagingWriter`] writes row groups one at a time, each begun with its writer
-//! settings ([`RowGroupSettings`]), fed batches in row order, and ended with the bloom filters
-//! its chunks carry. Where row groups begin and end is the caller's: one per source row group
-//! for a codec change.
+//! settings ([`RowGroupSettings`]), fed batches in row order, and ended with what each chunk
+//! keeps of what the writer built ([`ChunkTrim`]). Where row groups begin and end is the
+//! caller's: one per source row group for a codec change, where the run's rows are cut for
+//! resizing ([`super::resize`]).
 //!
 //! **Columns in parallel.** Each batch's leaf columns are encoded by `ArrowColumnWriter`s, one
 //! per leaf, and its top-level columns are added to the value hash ([`ValueHash`]); those are
@@ -31,7 +32,7 @@ use parquet::arrow::arrow_writer::{
 use parquet::bloom_filter::Sbbf;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::RowGroupMetaDataPtr;
-use parquet::file::properties::{EnabledStatistics, WriterPropertiesPtr};
+use parquet::file::properties::WriterPropertiesPtr;
 use parquet::file::writer::SerializedFileWriter;
 use parquet::schema::types::SchemaDescPtr;
 
@@ -60,8 +61,31 @@ pub struct StagingWriter {
 }
 
 struct OpenRowGroup {
-    settings: RowGroupSettings,
     writers: Vec<ArrowColumnWriter>,
+}
+
+/// What one chunk of a row group being ended keeps of what its writer built, and the bloom
+/// filter it carries.
+#[derive(Debug, Clone)]
+pub struct ChunkTrim {
+    /// Its statistics (dropped when a source chunk had none).
+    pub statistics: bool,
+    /// Its column index.
+    pub column_index: bool,
+    /// Its offset index.
+    pub offset_index: bool,
+    pub bloom: Bloom,
+}
+
+/// The bloom filter a chunk carries.
+#[derive(Debug, Clone)]
+pub enum Bloom {
+    /// None.
+    None,
+    /// This one: its source's, carried as is.
+    Carry(Sbbf),
+    /// The one its writer built, folded to at most `max_bytes` if given.
+    Built { max_bytes: Option<usize> },
 }
 
 impl StagingWriter {
@@ -111,9 +135,9 @@ impl StagingWriter {
     }
 
     /// Begins a row group written with `settings`.
-    pub fn begin(&mut self, settings: RowGroupSettings) -> Result<()> {
+    pub fn begin(&mut self, settings: &RowGroupSettings) -> Result<()> {
         assert!(self.open.is_none(), "the previous row group is ended first");
-        if self.factory.as_ref().is_none_or(|(s, _)| *s != settings) {
+        if self.factory.as_ref().is_none_or(|(s, _)| s != settings) {
             let properties = settings.properties(&self.schema);
             let nowhere =
                 SerializedFileWriter::new(io::sink(), self.schema.root_schema_ptr(), properties)
@@ -131,8 +155,13 @@ impl StagingWriter {
         let writers = factory
             .create_column_writers(self.row_groups)
             .map_err(|e| self.fail("can't encode", e))?;
-        self.open = Some(OpenRowGroup { settings, writers });
+        self.open = Some(OpenRowGroup { writers });
         Ok(())
+    }
+
+    /// Whether a row group is begun and not yet ended.
+    pub fn is_open(&self) -> bool {
+        self.open.is_some()
     }
 
     /// Encodes `batch` into the open row group, and adds it to the value hash.
@@ -173,9 +202,8 @@ impl StagingWriter {
     }
 
     /// Ends the open row group: closes its column writers, and appends their chunks to the
-    /// staging file, each with `bloom_filters[c]` (its source's, carried as is), and without
-    /// the page-index parts its source didn't have. Returns the row group's metadata.
-    pub fn end(&mut self, bloom_filters: Vec<Option<Sbbf>>) -> Result<RowGroupMetaDataPtr> {
+    /// staging file, each trimmed by `trims[c]`. Returns the row group's metadata.
+    pub fn end(&mut self, trims: Vec<ChunkTrim>) -> Result<RowGroupMetaDataPtr> {
         let open = self.open.take().expect("a row group is begun first");
         let n = open.writers.len();
         let slots: Vec<Mutex<Option<ArrowColumnWriter>>> = open
@@ -197,19 +225,36 @@ impl StagingWriter {
             .writer
             .next_row_group()
             .map_err(|e| self.stop.explain(write_error(&self.path, "can't write", e)))?;
-        for ((chunk, settings), bloom) in closed
-            .into_iter()
-            .zip(&open.settings.columns)
-            .zip(bloom_filters)
-        {
+        for (chunk, trim) in closed.into_iter().zip(trims) {
             self.stop.check()?;
             let mut chunk = chunk.into_inner().expect("never poisoned").expect("closed");
             let close = chunk.close_mut();
-            close.bloom_filter = bloom;
-            if settings.statistics != EnabledStatistics::Page {
+            close.bloom_filter = match trim.bloom {
+                Bloom::None => None,
+                Bloom::Carry(source) => Some(source),
+                Bloom::Built { max_bytes } => {
+                    close.bloom_filter.take().map(|built| match max_bytes {
+                        Some(max) if built.num_blocks() * BLOCK > max => fold(&built, max),
+                        _ => built,
+                    })
+                }
+            };
+            if !trim.statistics && close.metadata.statistics().is_some() {
+                close.metadata = close
+                    .metadata
+                    .clone()
+                    .into_builder()
+                    .clear_statistics()
+                    .build()
+                    .map_err(|e| {
+                        self.stop
+                            .explain(write_error(&self.path, "can't encode into", e))
+                    })?;
+            }
+            if !trim.column_index || !trim.statistics {
                 close.column_index = None;
             }
-            if !settings.offset_index {
+            if !trim.offset_index {
                 close.offset_index = None;
             }
             chunk
@@ -242,6 +287,19 @@ impl StagingWriter {
             .len();
         Ok((self.hash.digest(), bytes))
     }
+}
+
+/// The bytes of one block of a bloom filter's bitset.
+const BLOCK: usize = 32;
+
+/// `filter` folded to `bytes`, a power of two below its size: each block of the result is the
+/// OR of the blocks of `filter` that map to it, which is what inserting its values into a filter
+/// of that size gives (`Sbbf::union`).
+fn fold(filter: &Sbbf, bytes: usize) -> Sbbf {
+    let mut out = Sbbf::new_with_num_of_bytes(bytes);
+    out.union(filter)
+        .expect("a power-of-two filter folds into a smaller power of two");
+    out
 }
 
 /// Runs tasks `0..n` on up to `threads` scoped threads, each taking the next task in turn, and
