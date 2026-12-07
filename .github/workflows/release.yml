@@ -1,0 +1,49 @@
+# A pushed `v*` tag builds the release (docs/spec.md, "Building and shipping") with
+# `release/build.sh`, the same build `mise run release-build` runs locally: the
+# x86_64-unknown-linux-gnu binary, built in the Debian image release/Containerfile pins, and the
+# distroless image holding it. Then it pushes the image to ghcr.io/mwinters0/parquet-resize:<version>
+# and publishes a GitHub release of the archive and SHA256SUMS, whose asset name
+# (parquet-resize-v<version>-x86_64-unknown-linux-gnu.tar.xz) mise's `github:` backend picks up.
+# The tag must be `v` + Cargo.toml's version. Every action is pinned by commit.
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: The tag names Cargo.toml's version
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          test "$GITHUB_REF_NAME" = "v$version" || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+          echo "VERSION=$version" >> "$GITHUB_ENV"
+      # Rootless podman, as on a workstation.
+      - run: release/build.sh
+      - name: Push the image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          image=ghcr.io/mwinters0/parquet-resize:$VERSION
+          podman login ghcr.io --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          podman push --digestfile dist/image-digest "$image"
+          echo "IMAGE=ghcr.io/mwinters0/parquet-resize@$(cat dist/image-digest)" >> "$GITHUB_ENV"
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" \
+            --notes "Image: \`$IMAGE\` (\`ghcr.io/mwinters0/parquet-resize:$VERSION\`)" \
+            dist/*.tar.xz dist/SHA256SUMS

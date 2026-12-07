@@ -1,0 +1,7 @@
+# The release build's context (release/Containerfile) is the repo root, of which it needs only
+# these. Everything else (target/, dist/, .git, agent worktrees) stays out.
+*
+!Cargo.toml
+!Cargo.lock
+!src
+!LICENSE

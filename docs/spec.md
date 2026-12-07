@@ -603,12 +603,24 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   a glibc at least that new. The container image brings its own.
 - mimalloc is the global allocator, as in pgdt. glibc's per-thread arenas can hold freed memory
   the budget doesn't see, and column-parallel encoding allocates from many threads.
-- The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. GitHub Actions runs
-  `fmt`, `clippy` and `nextest` on every push.
-- A tag `v*` builds the `x86_64-unknown-linux-gnu` binary in the pinned image, and attaches it,
-  with a checksum, to a GitHub release (for `mise`'s `github:` backend). It also builds a
-  `gcr.io/distroless/cc` image (which includes glibc) holding only the binary, pushed to
+- The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. GitHub Actions
+  (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
+  warnings` and `cargo nextest run` on every push and pull request, with the Rust and nextest
+  `mise.toml` pins (`jdx/mise-action`). Every action is pinned by commit.
+- A tag `v*` (`release.yml`; it must be `v` + `Cargo.toml`'s version) builds the
+  `x86_64-unknown-linux-gnu` binary in the pinned image, and attaches it, with a checksum, to a
+  GitHub release (for `mise`'s `github:` backend). It also builds a `gcr.io/distroless/cc` image
+  (which includes glibc) holding only the binary, pushed to
   `ghcr.io/mwinters0/parquet-resize:<version>`, which callers pin by digest. x86-64 only for now.
+- **One build, local and in CI**: `release/build.sh` (`mise run release-build`) runs
+  `release/Containerfile` under rootless podman. Its build stage is `debian:trixie-slim` pinned
+  by digest, with apt reading the snapshot that image records (so gcc and the crt objects are
+  that day's), and the Rust `mise.toml` pins, installed by Debian's `rustup`. Its runtime stage is
+  `gcr.io/distroless/cc-debian13`, pinned by digest. Both carry glibc 2.41 (`findings.md`).
+  Outputs, under `dist/`: `parquet-resize-v<version>-x86_64-unknown-linux-gnu/` (the binary and
+  `LICENSE`), the same as a `.tar.xz` (names sorted, owner root, mtimes the commit's), and
+  `SHA256SUMS`. The script then runs the binary in the Debian image and runs the image, and
+  each must print `parquet-resize <version>`.
 
 ## Testing
 
@@ -621,11 +633,28 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
    nulls in a sort column, an existing output name, an interrupted run, and a full disk (a small
    tmpfs, gated because it needs a mount). Each must exit with its code and leave no file under
    a final name.
-3. **Acceptance on real data.** A `uv` script (PEP 723: pyarrow, duckdb) runs the tool inside a
-   memory-limited container, through this repo's own wrapper, a reduced copy of the pipeline's.
-   It runs over a reflink copy of the pipeline's daily export, never its live output or the
-   reference export (paths in `CLAUDE.local.md`). It is run by hand or as a `mise` task, never
-   in CI.
+3. **Acceptance on real data.** A `uv` script (`acceptance/run.py`, PEP 723: Python, pyarrow
+   and duckdb pinned) runs the tool inside a memory-limited container, through this repo's own
+   wrapper, a reduced copy of the pipeline's. It runs over a reflink copy of the pipeline's
+   daily export, never its live output or the reference export (paths in `CLAUDE.local.md`).
+   It is run by hand or as a `mise` task (`mise run acceptance -- …`), never in CI. Paths come
+   as arguments or environment, never from the repo.
+   - **The wrapper**, `bin/contained` (with `bin/inner.sh` inside), runs a binary in rootless
+     podman with 8 GiB of memory (swap included), 8 CPUs, no network, the inputs mounted
+     read-only and the output and staging directories read-write, each at its own path, in
+     `release/Containerfile`'s Debian image, so the release binary finds the glibc it was built
+     against. It reports wall time, the most anon memory a once-a-second sample saw, the
+     cgroup's `memory.peak` (which counts page cache, so a long read takes it to the limit) and
+     its OOM kills.
+   - The script runs the release binary that `mise run release-build` leaves in `dist/` (or
+     `--binary`). Each run writes into a fresh directory of its own under `--scratch`, which
+     must lie outside the trees it reads.
+   - A rerun from coalesced output first reflink-copies (`cp --reflink=auto`) the month's files
+     into its directory, and runs over that copy.
+   - The content hash runs in the script's own process, with DuckDB held to a memory limit
+     (default 4 GB) and 2 threads, as the pipeline's does. pgdt runs through the wrapper, from
+     its release image (`ghcr.io/mwinters0/pgdt`, pinned by digest in the script), with
+     `target_partitions` 1 and the order declared as the pipeline declares it.
 
    | Month | What it exercises |
    |---|---|

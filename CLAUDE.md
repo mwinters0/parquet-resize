@@ -30,10 +30,16 @@ cargo build [--release]
 cargo nextest run [<filter>]                 # the test runner
 cargo nextest run --test <target> <filter>
 cargo fmt && cargo clippy --all-targets
+mise run release-build                       # release/build.sh: the release into dist/, and its image
+bin/contained <binary> ARGS…                 # run it under 8 GiB and 8 CPUs; reports time and memory
+mise run acceptance -- --daily DIR --scratch DIR [--coalesced DIR] [--month T:YYYY-MM]…
 ```
 
 The release is a glibc binary built in a pinned Debian image, plus a `distroless/cc` image
-(`docs/spec.md`, "Building and shipping").
+(`docs/spec.md`, "Building and shipping"). CI (`.github/workflows/ci.yml`) runs fmt, clippy
+with `-D warnings` and nextest; a `v*` tag runs `release.yml`, which calls `release/build.sh`.
+The acceptance script (`acceptance/run.py`) runs the release binary through `bin/contained`;
+it is never run in CI. Pass it absolute paths: mise runs tasks from the repo root.
 
 ## Architecture
 

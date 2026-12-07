@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# contained [-e NAME=VALUE]... COMMAND ARGS...: run COMMAND in a rootless podman container under the
+# production pod's limits (8 GiB, memory and swap alike, and 8 CPUs), then report its wall time and
+# memory on stderr, and append them to $PR_MEMREPORT if set (columns in bin/inner.sh).
+# Acceptance runs of parquet-resize go through here (docs/spec.md, "Testing").
+#
+#   PR_RO_MOUNTS=<inputs> PR_MOUNTS=<scratch> bin/contained dist/parquet-resize-v*/parquet-resize \
+#     write --out-dir <scratch>/out --name 'part{:04}.parquet' <inputs>/*.parquet
+#   PR_IMAGE=ghcr.io/mwinters0/pgdt:0.5.0 PR_RO_MOUNTS=<dir> bin/contained pgdt sql -c '…'
+#
+# COMMAND is a path to a binary, whose directory is mounted read-only, or a command on the image's
+# PATH. Every directory is mounted at the same path, so absolute paths read the same inside; the
+# working directory inside is /. There is no network.
+#
+# Environment:
+#   PR_IMAGE      the image (default: release/Containerfile's pinned Debian, the release binary's
+#                 glibc); it needs a POSIX sh, coreutils and awk for bin/inner.sh
+#   PR_MEMORY     memory limit, memory+swap alike (default 8g)
+#   PR_CPUS       CPU limit (default 8)
+#   PR_MOUNTS     space-separated directories mounted read-write (outputs, staging)
+#   PR_RO_MOUNTS  space-separated directories mounted read-only (inputs), also inside a read-write one
+#   PR_NAME       container name (default pr-<epoch>-<pid>); `podman stop <name>` sends SIGTERM
+#   PR_MEMREPORT  a file to append the report line to
+set -euo pipefail
+HERE=$(dirname "$(realpath "$0")")
+REPO=$(realpath "$HERE/..")
+envs=(-e HOME=/tmp)
+while [[ ${1:-} == -e ]]; do envs+=(-e "${2:?-e NAME=VALUE}"); shift 2; done
+(( $# )) || { echo "usage: contained [-e NAME=VALUE]... COMMAND ARGS..." >&2; exit 2; }
+image=${PR_IMAGE:-$(sed -n 's/^ARG DEBIAN=//p' "$REPO/release/Containerfile")}
+cmd=$1; shift
+if [[ $cmd == */* ]]; then cmd=$(realpath "$cmd"); fi
+
+# A directory is mounted at its real path and, when a symlink leads to it, at the path as named.
+# Read-only mounts are set last, so they win for a path given twice, and mounts go in destination
+# order, a directory before anything inside it, so a read-only one inside a read-write one stays
+# read-only.
+declare -A at=()
+mount() { # mount DIR [:ro]
+  local named real dest
+  named=$(realpath -s "$1"); real=$(realpath "$1")
+  for dest in "$real" "$named"; do at[$dest]="$real:$dest${2:-}"; done
+}
+for d in ${PR_MOUNTS:-}; do mount "$d"; done
+if [[ -n ${PR_MEMREPORT:-} ]]; then
+  PR_MEMREPORT=$(realpath -m "$PR_MEMREPORT"); mkdir -p "$(dirname "$PR_MEMREPORT")"
+  mount "$(dirname "$PR_MEMREPORT")"; envs+=(-e "PR_MEMREPORT=$PR_MEMREPORT")
+fi
+mount "$HERE" :ro
+if [[ $cmd == /* ]]; then mount "$(dirname "$cmd")" :ro; fi
+for d in ${PR_RO_MOUNTS:-}; do mount "$d" :ro; done
+mounts=()
+while read -r dest; do mounts+=(-v "${at[$dest]}"); done < <(printf '%s\n' "${!at[@]}" | sort)
+
+# label=disable: relabelling a mounted data tree for SELinux would rewrite labels on every file.
+exec podman run --rm --init --network none \
+  --name "${PR_NAME:-pr-$(date +%s)-$$}" \
+  --memory "${PR_MEMORY:-8g}" --memory-swap "${PR_MEMORY:-8g}" --cpus "${PR_CPUS:-8}" \
+  --userns keep-id --security-opt label=disable \
+  -w / "${mounts[@]}" "${envs[@]}" \
+  --entrypoint sh "$image" "$HERE/inner.sh" "$cmd" "$@"

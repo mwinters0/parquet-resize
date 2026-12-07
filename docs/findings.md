@@ -208,3 +208,64 @@ either case: the `flate2-zlib-rs` feature selects a pure-Rust backend.
 
 On 2026-12-07 the current stable Rust is 1.100.1 (`mise ls-remote rust`), and `mise.toml` pins
 that version. mise's `rust` tool accepts `targets`, `components` and `profile` options.
+
+## The release's glibc
+
+Measured on 2026-12-07. `release/Containerfile`'s build image,
+`debian:trixie-slim@sha256:8aa5a7bf…44a0` (Debian 13.8, apt snapshot 20261123T000000Z), and its
+runtime image, `gcr.io/distroless/cc-debian13@sha256:2ff50a5c…34a0`, both carry **glibc
+2.41-12+deb13u5**. The binary built there asks for at most `GLIBC_2.34`, so it also runs on
+older systems than the image's glibc; the image's glibc is the one it is built against.
+Re-check, with the digests from the Containerfile:
+
+```sh
+podman run --rm <debian> ldd --version | head -1
+podman run --rm --entrypoint /lib64/ld-linux-x86-64.so.2 <distroless> --version | head -1
+objdump -T dist/parquet-resize-v*/parquet-resize | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+skopeo inspect --format '{{.Digest}}' docker://docker.io/library/debian:trixie-slim   # current digest
+```
+
+`release/build.sh` on the development machine: the first build compiled the release (fat LTO,
+one codegen unit) in 1 min 13 s inside the container; the binary is 2.0 MB, the `.tar.xz`
+674 KB. A rebuild with nothing changed takes seconds (podman's layer cache and the cargo cache
+mounts).
+
+## SELinux and binaries mounted into containers
+
+On the development machine (Fedora, SELinux enforcing, rootless podman), a binary under the home
+directory mounted into a container without `--security-opt label=disable` dies with SIGSEGV
+(exit 139) before `main`: the container may not map the file executable. With the option it
+runs. `bin/contained` and `release/build.sh` pass it. Re-check: run
+`podman run --rm -v <dist dir>:/opt/bin:ro <debian> /opt/bin/parquet-resize --version` with and
+without it.
+
+## The wrapper on a real month
+
+`plan --file-target 150MiB --compression zstd(15)` over `messages` 2026-10's daily files (124
+inputs, 945 row groups, 11,701,835 rows), through `bin/contained`: 0.13 s, `memory.peak`
+32 MiB. Inside, the tool found the 8 GiB limit in cgroup v2, a budget of 6,603,512,144 bytes,
+and 8 threads (the manifest's `settings`). It planned 32 outputs. Re-check: the command in
+`CLAUDE.md`, "Commands", with `PR_RO_MOUNTS` set to the month's directory.
+
+## pgdt keeps a declared order across files that don't overlap, in any name order
+
+pgdt 0.5.0 (DataFusion 55.1.0), `target_partitions` 1, `CREATE EXTERNAL TABLE … WITH ORDER
+("timestamp" ASC, "id" ASC)` over a directory: two files whose ranges don't overlap, named in
+the reverse of their time order, are scanned in time order (`file_groups={1 group: [[b, a]]}`),
+with no `SortExec`. Two copies of one file, whose ranges overlap, give a `SortExec`. So the
+acceptance script's `EXPLAIN` check catches overlapping outputs, not misnamed ones; the
+pipeline's own order check (rows never descend across the files in name order) catches those.
+The logical plan shows `Sort:` either way; only the physical plan tells. Re-check:
+`acceptance/run.py`'s `explain` over a directory holding such files.
+
+## pyarrow drops a chunk's column index along with its statistics
+
+pyarrow 26.0.1 with `write_page_index=True` wrote no column index for `msg` chunks holding
+string values of up to 8,000 bytes (the offset index was written), and did write one where values
+were at most 4,000 bytes. A chunk without statistics has no column index. The exact threshold
+was not measured. The tool copies chunks as they are, so outputs of such inputs fail the
+acceptance check "a column and an offset index on every chunk". The daily files of the six
+acceptance months (spec, "Testing"), written by DataFusion, have both on every chunk, giant
+values included (checked 2026-12-07 with pyarrow's `has_column_index` and `has_offset_index`).
+Re-check: write a column of 8 KB strings with pyarrow and read `has_column_index` from its
+metadata.

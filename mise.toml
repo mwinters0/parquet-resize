@@ -1,7 +1,16 @@
 [tools]
 # Every tool is pinned exactly (docs/spec.md, "Building and shipping"); there is no
-# rust-toolchain.toml.
+# rust-toolchain.toml. `release/build.sh` reads the Rust version from the next line, and CI
+# installs the first two tools.
 rust = { version = "1.100.1", components = "clippy,rustfmt", profile = "minimal" }
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.146"
-# The acceptance script (PEP 723 dependencies, run contained).
+# The acceptance script (PEP 723: its Python and packages are pinned in its header).
 uv = "0.12.17"
+
+[tasks.release-build]
+description = "Build the release binary, archive and image in the pinned Debian image (rootless podman)"
+run = "release/build.sh"
+
+[tasks.acceptance]
+description = "Run the acceptance script on real data, never in CI: mise run acceptance -- --daily DIR --scratch DIR …"
+run = "uv run --script acceptance/run.py"
