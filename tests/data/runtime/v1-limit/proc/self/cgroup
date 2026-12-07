@@ -1,0 +1,5 @@
+12:memory:/svc
+6:cpuset:/
+4:cpu,cpuacct:/svc
+1:name=systemd:/svc
+0::/svc
