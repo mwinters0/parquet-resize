@@ -619,7 +619,9 @@ metadata above, and it drops a bloom filter it can't read, where this tool refus
   buffer; in pass 1, at the next batch, or within an encoder at its next page), removes every
   temp and staging file, and exits with the codes above. SIGINT and
   SIGTERM set a flag the run checks; a second signal while the first is handled exits at once
-  with the same code, without cleaning up.
+  with the same code, without cleaning up. The handlers are installed as the run starts, in
+  `plan` too, so a signal at any point exits 130 or 143; one that arrives while footers are
+  read takes effect once they all are.
 
 ## Verifying
 
@@ -799,8 +801,9 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   the budget doesn't see, and column-parallel encoding allocates from many threads.
 - The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. GitHub Actions
   (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings` and `cargo nextest run` on every push and pull request, with the Rust and nextest
-  `mise.toml` pins (`jdx/mise-action`). Every action is pinned by commit.
+  warnings`, `cargo doc --no-deps` with warnings denied, and `cargo nextest run` on every push
+  and pull request, with the Rust and nextest `mise.toml` pins (`jdx/mise-action`). Every
+  action is pinned by commit.
 - A tag `v*` (`release.yml`; it must be `v` + `Cargo.toml`'s version) builds the
   `x86_64-unknown-linux-gnu` binary in the pinned image, and attaches it, with a checksum, to a
   GitHub release (for `mise`'s `github:` backend). It also builds a `gcr.io/distroless/cc` image
@@ -823,10 +826,24 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
    boundaries, nested types, empty row groups, nulls, bloom filters, and giant values scaled
    down. Property tests (`proptest`) cover the planner and the value-hash round trip. There are
    no committed binary fixtures and no Python.
-2. **Failure cases**, in Rust: out-of-order inputs, a schema mismatch, a missing statistic,
-   nulls in a sort column, an existing output name, an interrupted run, and a full disk (a small
-   tmpfs, gated because it needs a mount). Each must exit with its code and leave no file under
-   a final name.
+2. **Failure cases**, in Rust, through the built binary (`tests/failures.rs`): out-of-order
+   inputs, a schema mismatch, a missing statistic, nulls in a sort column, an existing output
+   or temp name, a run interrupted by a real SIGINT or SIGTERM (while footers are read, in pass
+   1 and in pass 2, and a second signal), and a full disk, both refused by the free-space check
+   and filling while pass 1 or pass 2 writes. Each must exit with its code, leave no file under
+   a final name and no temp or staging file (but after a second signal), and leave the inputs'
+   bytes and mtimes as they were.
+   - **The full disk** is a small tmpfs mounted rootless, in a user and mount namespace
+     (`unshare -rm`). Where unprivileged user namespaces aren't allowed, those tests are skipped
+     with a message, unless `PARQUET_RESIZE_REQUIRE_TMPFS` is set, as CI sets it (CI lifts
+     Ubuntu's AppArmor restriction on them first).
+   - **Test hooks.** Debug builds, and only they (`cfg(debug_assertions)`), read
+     `PARQUET_RESIZE_TEST_HOOKS` (`src/test_hooks.rs`): pause at a named stage until a signal
+     or a resume file, so a signal or a full disk arrives at a known point; skip the hard link
+     or the reflink for kept files, so each fallback runs; and two faults (staged row groups
+     without `sorting_columns`, resize cuts inside ties) that pass 1's verification must catch
+     (exit 4). A release build contains none of them, nor the variable's name. Tests that need
+     them are ignored under `--release`.
 3. **Acceptance on real data.** A `uv` script (`acceptance/run.py`, PEP 723: Python, pyarrow
    and duckdb pinned) runs the tool inside a memory-limited container, through this repo's own
    wrapper, a reduced copy of the pipeline's. It runs over a reflink copy of the pipeline's

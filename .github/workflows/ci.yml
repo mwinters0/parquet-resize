@@ -1,4 +1,4 @@
-# fmt, clippy and the suite on every push and pull request (docs/spec.md, "Building and
+# fmt, clippy, rustdoc and the suite on every push and pull request (docs/spec.md, "Building and
 # shipping"), with the Rust and nextest that mise.toml pins. Every action is pinned by commit.
 name: ci
 
@@ -28,4 +28,12 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo fmt --check
       - run: cargo clippy --all-targets --locked -- -D warnings
+      - run: cargo doc --no-deps --locked
+        env:
+          RUSTDOCFLAGS: -D warnings
+      # The full-disk tests mount a tmpfs in an unprivileged user namespace, which Ubuntu's
+      # AppArmor forbids by default; they must run here, not skip (docs/spec.md, "Testing").
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - run: cargo nextest run --locked
+        env:
+          PARQUET_RESIZE_REQUIRE_TMPFS: "1"

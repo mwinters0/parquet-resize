@@ -638,7 +638,7 @@ fn comparable(t: &DataType) -> bool {
     }
 }
 
-/// The key of row `i` of `array`, a non-null value of a type [`comparable`] accepts.
+/// The key of row `i` of `array`, a non-null value of a type `comparable` accepts.
 pub fn key(array: &dyn Array, i: usize) -> Key<'_> {
     use DataType::*;
     macro_rules! int {

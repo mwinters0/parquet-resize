@@ -44,6 +44,9 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **A second SIGINT/SIGTERM exits at once without cleanup**, and a manifest that can't be
   written after the rename exits 5 with the outputs in place: the two exceptions to "nothing
   left behind" (spec "Exit codes").
+- **The signal handlers are installed as the run starts**, in `plan` too, so every signal exits
+  130/143; but the flag isn't checked while footers are read, so a signal then takes effect
+  only once every footer is read (spec "Writing").
 
 ### Planning
 - **The floor** is a hard constraint inside the DP; a run below it merges with its smaller kept
@@ -118,7 +121,9 @@ When an item is settled, delete it here and leave the spec saying what is.
   write such files; unit tests only); encryption only on hand-tampered files.
 - **Untested resizing paths**: an I/O error while walking page headers or reading a bloom
   filter header (exit 5; no fault injection); the verification failures for a staged row group
-  with wrong `sorting_columns` or a non-strict boundary (pass 1 can't be made to produce one);
+  with the wrong row count or no statistics on the first sort column (pass 1 can't be made to
+  produce one, and no test fault reaches them; the wrong `sorting_columns` and a non-strict
+  boundary are reached only through the test hooks' faults);
   `resized_row_group_over_max` from a short measure rather than a tie; a resized chunk whose
   sources lack statistics (dropped by the trim); sort keys of dictionary, `Float16`,
   `Decimal256` or descending columns in a real run (unit tests cover keys only); a bloom filter
@@ -132,9 +137,16 @@ When an item is settled, delete it here and leave the spec saying what is.
   sources had none: a feature the inputs didn't have.
 - **A resize run with bloom filters opens its inputs twice**: once to read the filters' headers
   (their sizes), once to decode.
-- **Never exercised**: the reflink fallback (hard links win where reflinks work); real signals
-  sent to the binary (only the in-process stop flag is tested); the full-disk test on a small
-  tmpfs (spec "Testing" item 2).
+- **Signals reach the binary only at the test hooks' pauses**: once footers are read, after a
+  batch is staged, and between outputs. A signal inside a long chunk copy or an encoder's page
+  is tested only in-process (the stop flag) and in the spill store's unit test.
+- **The full disk fills at a pause**, and both cases (pass 1 and pass 2) fail when the footer
+  is written, since a `BufWriter` holds the rest: ENOSPC from a spill file or in the middle of a
+  chunk isn't exercised. The tests need unprivileged user namespaces; CI enables them with a
+  sysctl and requires the tests to run (`PARQUET_RESIZE_REQUIRE_TMPFS`), which hasn't run on
+  GitHub yet. Elsewhere they skip with a message.
+- **The test hooks are gated on `debug_assertions`**, not a feature: a release profile that
+  turned debug assertions on would carry them.
 - **Truncated statistics** can make the order check refuse inputs that tie within the truncated
   prefix (the error says so).
 - **Decoded size is underestimated** for dictionary-encoded byte-array chunks without size
@@ -160,4 +172,3 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **`mise run acceptance` needs absolute paths** (mise runs tasks from the repo root).
 - **Thread discovery's fallback** reads the real machine's `available_parallelism` even under a
   fixture root when `/proc/self/status` is missing.
-- **`cargo doc`** has 3 ambiguous intra-doc-link warnings (`write`, `classify`).

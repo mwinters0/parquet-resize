@@ -226,6 +226,7 @@ pub fn write(
             seconds: started.elapsed().as_secs_f64(),
         }));
         renames.push((temp, write.out_dir.join(name)));
+        crate::test_hooks::pause("pass2", stop);
     }
     reader.close();
     if let Some(order) = &inputs.order {

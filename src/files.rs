@@ -125,7 +125,12 @@ pub fn place_kept(
     stop: &Stop,
 ) -> Result<Placement> {
     // Follow a symlinked input, so the output is the file and not the link.
-    match rustix::fs::linkat(CWD, input, CWD, temp, AtFlags::SYMLINK_FOLLOW) {
+    let linked = if crate::test_hooks::no_hardlink() {
+        Err(Errno::PERM)
+    } else {
+        rustix::fs::linkat(CWD, input, CWD, temp, AtFlags::SYMLINK_FOLLOW)
+    };
+    match linked {
         Ok(()) => {
             temps.track(temp.to_owned());
             return Ok(Placement::Hardlink);
@@ -135,7 +140,12 @@ pub fn place_kept(
     }
     let source = File::open(input).map_err(|e| Error::io("can't open kept input", input, e))?;
     let target = temps.create(temp)?;
-    match rustix::fs::ioctl_ficlone(&target, &source) {
+    let cloned = if crate::test_hooks::no_reflink() {
+        Err(Errno::OPNOTSUPP)
+    } else {
+        rustix::fs::ioctl_ficlone(&target, &source)
+    };
+    match cloned {
         Ok(()) => {
             target
                 .sync_all()

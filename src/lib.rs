@@ -4,12 +4,13 @@
 //! [`pages`] for the page headers of chunks too large to bound otherwise), plan which files are
 //! kept and where the others are cut ([`plan`]), re-encode what must be re-encoded into staging
 //! ([`normalize`]), assemble the outputs by byte copy ([`assemble`]), verify them ([`verify`]),
-//! and rename them into place all at once ([`write`] runs these, with [`files`] for what
+//! and rename them into place all at once ([`mod@write`] runs these, with [`files`] for what
 //! touches the filesystem). [`limits`] discovers the memory and CPU limits that re-encoding
 //! budgets against, and [`manifest`] reports the plan as JSON. [`cli`] parses the command line
 //! into [`Options`], [`sort`] holds the sort order in force and its comparisons, [`hash`] the
 //! chunk hashes, [`value_hash`] the hash of decoded values, [`signals`] the stop flag SIGINT and
-//! SIGTERM set, and [`error`] the error type and its exit codes.
+//! SIGTERM set, and [`error`] the error type and its exit codes. Debug builds also have test
+//! hooks, read from `PARQUET_RESIZE_TEST_HOOKS` (`src/test_hooks.rs`); release builds have none.
 
 pub mod assemble;
 pub mod cli;
@@ -25,6 +26,7 @@ pub mod pages;
 pub mod plan;
 pub mod signals;
 pub mod sort;
+pub(crate) mod test_hooks;
 pub(crate) mod thrift;
 pub mod value_hash;
 pub mod verify;
@@ -34,8 +36,14 @@ pub use error::{Error, Result};
 pub use options::Options;
 
 /// Runs `plan` or `write` with validated options. The manifest goes to stdout or
-/// `--manifest`; progress and warnings go to stderr.
+/// `--manifest`; progress and warnings go to stderr. Installs the SIGINT and SIGTERM handlers
+/// first, so a signal at any point ends the run with its exit code: checked once the footers
+/// are read, once the plan is made, and throughout `write`.
 pub fn run(options: &Options) -> Result<()> {
+    let stop = signals::Stop::install().map_err(|error| Error::Io {
+        context: "can't install the SIGINT and SIGTERM handlers".into(),
+        error,
+    })?;
     let limits = limits::Limits::discover(
         options.memory_limit,
         options.threads.map(std::num::NonZeroUsize::get),
@@ -43,6 +51,8 @@ pub fn run(options: &Options) -> Result<()> {
     .map_err(|e| Error::Usage(e.to_string()))?;
     let inputs =
         footers::read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
+    test_hooks::pause("read", &stop);
+    stop.check()?;
     let row_groups = inputs.non_empty_row_groups().count();
     let rows: u64 = inputs.files.iter().map(|f| f.rows).sum();
     let order = match &inputs.order {
@@ -82,16 +92,13 @@ pub fn run(options: &Options) -> Result<()> {
         plan.outputs.len() - kept,
         plan.classification.decode_runs.len(),
     );
+    stop.check()?;
     match &options.mode {
         options::Mode::Plan { .. } => {
             manifest::Manifest::from_plan(&plan, &inputs, options, &limits)
                 .emit(options.manifest.as_deref())
         }
         options::Mode::Write(w) => {
-            let stop = signals::Stop::install().map_err(|error| Error::Io {
-                context: "can't install the SIGINT and SIGTERM handlers".into(),
-                error,
-            })?;
             let manifest = write::write(&inputs, options, w, &plan, &limits, &stop, &mut |e| {
                 eprintln!("parquet-resize: {e}")
             })?;

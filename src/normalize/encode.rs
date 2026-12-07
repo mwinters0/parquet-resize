@@ -198,6 +198,7 @@ impl StagingWriter {
         drop(hashes);
         result.map_err(|e| self.fail("can't encode into", e))?;
         self.hash.add_rows(batch.num_rows());
+        crate::test_hooks::pause("pass1", &self.stop);
         Ok(())
     }
 

@@ -2,7 +2,7 @@
 //! row groups are copied or re-encoded, and where each run of the other inputs is cut.
 //!
 //! Three steps, each its own module or function:
-//! 1. [`classify`]: from footers alone, which inputs are keepable, and each row group's mode
+//! 1. [`classify()`]: from footers alone, which inputs are keepable, and each row group's mode
 //!    (copied, re-encoded in a [`DecodeRun`], or empty and left out). Pass 1 (`normalize`)
 //!    executes the decode runs.
 //! 2. The units: every non-empty row group as a copied unit, except that each decode run
@@ -149,7 +149,7 @@ pub struct Plan {
 }
 
 impl Plan {
-    /// The plan `plan` prints: [`classify`], [`estimate_staged`], then [`Plan::new`].
+    /// The plan `plan` prints: [`classify()`], [`estimate_staged`], then [`Plan::new`].
     pub fn estimate(inputs: &Inputs, options: &Options) -> Plan {
         let classification = classify(inputs, options);
         let staged = estimate_staged(inputs, &classification);

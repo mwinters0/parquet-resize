@@ -710,7 +710,13 @@ fn stage_run(
             .set_created_by(created_by())
             // `ARROW:schema` among them, so the staging file decodes to the inputs' Arrow types.
             .set_key_value_metadata(inputs.file_level.key_value_metadata.clone())
-            .set_sorting_columns(inputs.order.as_ref().map(|o| o.sorting_columns()))
+            .set_sorting_columns(
+                inputs
+                    .order
+                    .as_ref()
+                    .filter(|_| !crate::test_hooks::fault("sorting-columns"))
+                    .map(|o| o.sorting_columns()),
+            )
             .build(),
     );
     let mut writer = StagingWriter::new(
@@ -908,6 +914,11 @@ fn stage_resized(
                         };
                         match ord {
                             Some(Some(Ordering::Less)) => true,
+                            Some(Some(Ordering::Equal))
+                                if crate::test_hooks::fault("cut-in-ties") =>
+                            {
+                                true
+                            }
                             Some(Some(Ordering::Greater)) => {
                                 return Err(Error::Refused(format!(
                                     "{}, row group {}: sort column `{}` decreases between two \

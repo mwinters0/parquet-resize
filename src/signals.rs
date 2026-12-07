@@ -1,8 +1,9 @@
 //! Stopping on SIGINT and SIGTERM (`docs/spec.md`, "Writing" and "Exit codes").
 //!
-//! A [`Stop`] is a flag the signal handlers set and `write` checks: at every chunk boundary,
-//! within long copies, and between stages. On it, the run stops, removes its temp files, and
-//! exits 130 (SIGINT) or 143 (SIGTERM). A second signal while the first is being handled ends
+//! A [`Stop`] is a flag the signal handlers set and the run checks: once the footers are read,
+//! once the plan is made, and in `write` at every chunk boundary, within long copies, and
+//! between stages. The handlers are installed when the run starts, in `plan` as in `write`. On
+//! the flag, the run stops, removes its temp files, and exits 130 (SIGINT) or 143 (SIGTERM). A second signal while the first is being handled ends
 //! the process at once with the same code, for a caller who doesn't want to wait for the
 //! cleanup.
 //!
