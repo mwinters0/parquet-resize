@@ -3,8 +3,8 @@
 //!
 //! The types here serialize in the spec's shape, with keys in a fixed order and pretty-printed,
 //! so that the same plan prints the same bytes. [`Manifest::from_plan`] fills them from a
-//! [`Plan`]; `write` overrides what it learns by writing (how each kept output was placed, and
-//! the exact sizes).
+//! [`Plan`]; `write` overrides what it learns by writing ([`Manifest::set_written`]: how each
+//! kept output was placed, and the exact sizes).
 
 use std::io::Write;
 use std::path::Path;
@@ -294,6 +294,15 @@ impl Manifest {
             outputs,
             warnings,
         }
+    }
+
+    /// Records what `write` learnt of output `k` by writing it: how it was placed, and its exact
+    /// size. Every figure of an output assembled by byte copy is then exact.
+    pub fn set_written(&mut self, k: usize, how: How, bytes: u64) {
+        let output = &mut self.outputs[k];
+        output.how = how;
+        output.bytes = bytes;
+        output.estimated = false;
     }
 
     /// The manifest as pretty-printed JSON, ending in a newline.

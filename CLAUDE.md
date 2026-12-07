@@ -58,6 +58,10 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
    all or nothing.
 6. **`limits`**: the memory limit and CPU quota from the cgroup and `/proc/meminfo`, ported
    from pgdt.
+7. **`write`** runs `write` end to end: preflight (names, free space), each output assembled or
+   placed and verified in order, then the rename. `files` holds what touches the filesystem
+   (links, reflinks, temp files, the no-replace rename), `hash` the chunk hashes, and
+   `signals` the stop flag SIGINT and SIGTERM set.
 
 ## Invariants that shape every change
 

@@ -27,6 +27,7 @@ use parquet::file::metadata::{
 use parquet::file::properties::WriterVersion;
 use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 
+use crate::assemble::SOURCE_CREATED_BY_KEY;
 use crate::error::{Error, Result};
 use crate::options::SortRequest;
 use crate::sort::{Bounds, OrderInForce, OrderSource, SortColumn, StatsProblem};
@@ -60,6 +61,9 @@ pub struct InputFile {
     pub version: i32,
     /// The writer that wrote it.
     pub created_by: Option<String>,
+    /// The writers its [`SOURCE_CREATED_BY_KEY`] entry lists, if it is this tool's output (a
+    /// JSON array of strings; a value that isn't one counts as a single writer).
+    pub source_created_by: Vec<String>,
     /// Whether any chunk has an offset index.
     pub has_offset_index: bool,
     /// Whether any chunk has a column index.
@@ -116,7 +120,8 @@ pub struct ChunkSummary {
 pub struct FileLevel {
     /// The schema (identical across inputs).
     pub schema: SchemaDescPtr,
-    /// Key-value metadata, as the first input has it (the others hold the same entries).
+    /// Key-value metadata, as the first input has it. The others hold the same entries, but for
+    /// [`SOURCE_CREATED_BY_KEY`], which each input may have or not, with any value.
     pub key_value_metadata: Option<Vec<KeyValue>>,
     /// Column orders (identical across inputs).
     pub column_orders: Option<Vec<ColumnOrder>>,
@@ -458,6 +463,7 @@ impl<'a> Collector<'a> {
             rows,
             version: fm.version(),
             created_by: fm.created_by().map(str::to_owned),
+            source_created_by: source_created_by(fm.key_value_metadata().map(Vec::as_slice)),
             has_offset_index: page_index.is_some_and(|p| p.has_offset_indexes()),
             has_column_index: page_index.is_some_and(|p| p.has_column_indexes()),
             row_groups,
@@ -781,12 +787,30 @@ fn schema_difference(a: &SchemaDescriptor, b: &SchemaDescriptor) -> String {
         .into()
 }
 
+/// The writers a [`SOURCE_CREATED_BY_KEY`] entry in `kv` lists: none without one.
+fn source_created_by(kv: Option<&[KeyValue]>) -> Vec<String> {
+    let Some(value) = kv
+        .unwrap_or_default()
+        .iter()
+        .find(|e| e.key == SOURCE_CREATED_BY_KEY)
+        .and_then(|e| e.value.as_deref())
+    else {
+        return Vec::new();
+    };
+    serde_json::from_str(value).unwrap_or_else(|_| vec![value.to_owned()])
+}
+
 /// The first difference between two sets of key-value metadata, or `None` if they hold the
-/// same entries (in any order).
+/// same entries (in any order). [`SOURCE_CREATED_BY_KEY`] is not compared: it differs between
+/// this tool's outputs and the files it kept, and outputs merge it.
 fn key_value_difference(a: Option<&[KeyValue]>, b: Option<&[KeyValue]>) -> Option<String> {
     fn entries(kv: Option<&[KeyValue]>) -> BTreeMap<&str, Vec<Option<&str>>> {
         let mut map: BTreeMap<&str, Vec<Option<&str>>> = BTreeMap::new();
-        for e in kv.unwrap_or_default() {
+        for e in kv
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.key != SOURCE_CREATED_BY_KEY)
+        {
             map.entry(e.key.as_str())
                 .or_default()
                 .push(e.value.as_deref());
@@ -840,5 +864,27 @@ mod tests {
                 .unwrap()
                 .contains("lacks entry `y`")
         );
+        // The tool's own record of source writers is not compared.
+        let mut e = a.clone();
+        e.push(KeyValue::new(
+            SOURCE_CREATED_BY_KEY.into(),
+            r#"["w"]"#.to_owned(),
+        ));
+        assert_eq!(key_value_difference(Some(&a), Some(&e)), None);
+    }
+
+    #[test]
+    fn recorded_writers_parse_from_their_entry() {
+        assert!(source_created_by(None).is_empty());
+        let kv = vec![KeyValue::new(
+            SOURCE_CREATED_BY_KEY.into(),
+            r#"["a","b"]"#.to_owned(),
+        )];
+        assert_eq!(source_created_by(Some(&kv)), ["a", "b"]);
+        let kv = vec![KeyValue::new(
+            SOURCE_CREATED_BY_KEY.into(),
+            "plain".to_owned(),
+        )];
+        assert_eq!(source_created_by(Some(&kv)), ["plain"]);
     }
 }

@@ -3,22 +3,28 @@
 //! The design is `docs/spec.md`. In outline: read every input's footer ([`footers`]), plan which
 //! files are kept and where the others are cut ([`plan`]), re-encode what must be re-encoded
 //! into staging ([`normalize`]), assemble the outputs by byte copy ([`assemble`]), verify them
-//! ([`verify`]), and rename them into place all at once. [`limits`] discovers the memory and
-//! CPU limits that re-encoding budgets against, and [`manifest`] reports the plan as JSON.
-//! [`cli`] parses the command line into [`Options`], [`sort`] holds the sort order in force and
-//! its comparisons, and [`error`] the error type and its exit codes.
+//! ([`verify`]), and rename them into place all at once ([`write`] runs these, with [`files`]
+//! for what touches the filesystem). [`limits`] discovers the memory and CPU limits that
+//! re-encoding budgets against, and [`manifest`] reports the plan as JSON. [`cli`] parses the
+//! command line into [`Options`], [`sort`] holds the sort order in force and its comparisons,
+//! [`hash`] the chunk hashes, [`signals`] the stop flag SIGINT and SIGTERM set, and [`error`]
+//! the error type and its exit codes.
 
 pub mod assemble;
 pub mod cli;
 pub mod error;
+pub mod files;
 pub mod footers;
+pub mod hash;
 pub mod limits;
 pub mod manifest;
 pub mod normalize;
 pub mod options;
 pub mod plan;
+pub mod signals;
 pub mod sort;
 pub mod verify;
+pub mod write;
 
 pub use error::{Error, Result};
 pub use options::Options;
@@ -62,11 +68,37 @@ pub fn run(options: &Options) -> Result<()> {
         plan.outputs.len() - kept,
         plan.classification.decode_runs.len(),
     );
-    match options.mode {
+    match &options.mode {
         options::Mode::Plan { .. } => {
             manifest::Manifest::from_plan(&plan, &inputs, options, &limits)
                 .emit(options.manifest.as_deref())
         }
-        options::Mode::Write(_) => Err(Error::NotImplemented("writing")),
+        options::Mode::Write(w) => {
+            let stop = signals::Stop::install().map_err(|error| Error::Io {
+                context: "can't install the SIGINT and SIGTERM handlers".into(),
+                error,
+            })?;
+            let manifest = write::write(&inputs, options, w, &plan, &limits, &stop, &mut |p| {
+                eprintln!("parquet-resize: {p}")
+            })?;
+            eprintln!(
+                "parquet-resize: verified {} output(s) and renamed them into {}",
+                manifest.outputs.len(),
+                w.out_dir.display()
+            );
+            // The outputs are in place by now: say so if the manifest can't be written.
+            manifest
+                .emit(options.manifest.as_deref())
+                .map_err(|e| match e {
+                    Error::Io { context, error } => Error::Io {
+                        context: format!(
+                            "every output is in place in {}, but {context}",
+                            w.out_dir.display()
+                        ),
+                        error,
+                    },
+                    other => other,
+                })
+        }
     }
 }

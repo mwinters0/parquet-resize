@@ -122,6 +122,74 @@ Source: the crates.io copy of `parquet-60.2.0` in the local cargo registry.
 Re-check: grep those files for `feature = "encryption"`, `split_compression_string` and
 `fn page_index`.
 
+## arrow-rs `parquet` 60.2.0: byte copy, and what the writer stamps
+
+Source: the crates.io copy of `parquet-60.2.0` in the local cargo registry. Line numbers are in
+`src/file/writer.rs` unless named.
+
+- **`append_column` streams.** It positions a reader with `reader.get_read(offset)` (`:729`)
+  and hands it to `append_column_from_read`, which wraps it in `take(compressed_size)` and
+  runs `std::io::copy` into the file writer (`:749-750`). For a reader and writer it doesn't
+  specialise, `io::copy` moves bytes through an 8 KiB stack buffer (`DEFAULT_BUF_SIZE`;
+  `library/std/src/io/copy.rs:101, 195, 270-274` in the Rust 1.98 source, the `rust-src`
+  installed here). Its Linux `kernel_copy` path (`:67`) applies only to std's file-like types,
+  and its `BufReader`/`BufWriter` paths only to those types themselves; the tool's reader is
+  its own type and the writer is arrow-rs's `TrackedWrite`, so neither applies, and the
+  hashing reader sees every byte. The chunk is never held whole. `File`'s own `ChunkReader` returns a
+  `BufReader<File>` with the default 8 KiB capacity (`src/file/reader.rs:77-84`); the tool
+  passes its own reader instead, whose `get_read` returns a hashing reader over a 1 MiB
+  `BufReader`, so it buffers 1 MiB at most. Its `get_bytes` (used only for bloom filters)
+  reads the requested range whole.
+- **`total_byte_size` is recomputed.** The row-group writer sums `r.metadata.uncompressed_size()`
+  of every chunk appended (`:636`) and stamps that on close (`:891`), whatever the source row
+  group's value. For row groups written by arrow-rs the two are equal (the round-trip test in
+  `tests/write.rs` checks it).
+- **`sorting_columns` comes from the properties** on every row group closed (`:893`).
+- **Column orders come from the schema.** `ThriftMetadataWriter::finish` writes, for every
+  leaf, `ColumnOrder::column_order_for_type` of its types, unconditionally
+  (`src/file/metadata/writer.rs:149-166`). There is no way to write a file's column orders as
+  given, or to omit them.
+- **Key-value metadata** is the properties' entries followed by those appended with
+  `append_key_value_metadata` (`:353-357`); `created_by` is the properties' (`:369`). Only
+  `ArrowWriter` adds `ARROW:schema`, so a plain `SerializedFileWriter` writes exactly the
+  entries given.
+- **Bloom filters** passed in a `ColumnCloseResult` are written after their row group by
+  default (`BloomFilterPosition::AfterRowGroup`, `:283`), from the parsed `Sbbf`
+  (`src/bloom_filter/mod.rs`, `read_from_column_chunk` `:459`, `write` `:402`).
+- **Statistics, the column index and the offset index survive the copy exactly**: re-read,
+  they compare equal to the source's (`Statistics`, `ColumnIndexMetaData`), with the offset
+  index's page offsets shifted (`tests/write.rs`,
+  `outputs_read_back_as_the_inputs_with_their_metadata`).
+- **`ColumnPath`'s `Display` quotes the path** (`"body"`); `.string()` gives it bare.
+
+Re-check: read the lines named, and run `cargo nextest run --test write`.
+
+## Key-value entries reach Arrow schemas
+
+The Arrow reader turns every key-value entry but `ARROW:schema` into Arrow schema metadata, so
+an output's schema carries `parquet-resize.source_created_by` and an input's doesn't
+(`tests/write.rs` compares rows with schema metadata dropped for that reason). DataFusion
+55.1.0 merges the schemas of a table's files with `Schema::try_merge`, which fails when two
+files give one key different values (arrow-schema 60.2.0, `src/schema.rs:400-417`), but by
+default it clears schema metadata first: `skip_metadata` defaults to true
+(`datafusion/common/src/config.rs:1218`, used in
+`datafusion/datasource-parquet/src/file_format.rs:393-396`). Re-check: grep those files for
+`skip_metadata` and `conflicting metadata`.
+
+## Filesystems on the development machine
+
+`/tmp`, where `tempfile` puts test fixtures, is tmpfs; the repo and its `target/` are on btrfs.
+A kept file written from `/tmp` into a directory under `target/` therefore can't be hard-linked
+(`EXDEV`) or reflinked, and is byte-copied: `tests/write.rs`,
+`kept_files_on_another_filesystem_are_copied_and_hashed`, exercises that path here. Re-check
+with `stat -f -c %T /tmp target`.
+
+## Writing many row groups is fast
+
+One output of 2,000 one-row row groups (12,000 chunks), written, verified and read back,
+including building the fixture: 1.4 s in a debug build and 0.7 s in release, on the 24-core
+development machine (`cargo nextest run [--release] --test write thousands`).
+
 ## Crate versions
 
 On 2026-12-07 the latest `parquet` on crates.io is **60.2.0**. 59.2.0 was chosen only because

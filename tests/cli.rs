@@ -90,21 +90,68 @@ fn plan_prints_the_manifest_and_exits_0() {
 }
 
 #[test]
-fn write_plans_then_stops() {
+fn write_writes_the_outputs_and_prints_the_manifest() {
     let fx = Fixture::new();
     let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
     let out_dir = fx.path("out");
-    let out = run(&[
+    std::fs::create_dir(&out_dir).unwrap();
+    let args = [
         "write",
         "--out-dir",
         out_dir.to_str().unwrap(),
         "--name",
         "p{}.parquet",
         a.to_str().unwrap(),
+    ];
+    let out = run(&args);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
+    assert!(err.contains("planned 1 output(s)"), "{err}");
+    assert!(
+        err.contains("wrote p1.parquet (rewritten): 1 row group(s)"),
+        "{err}"
+    );
+    let manifest: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let output = &manifest["outputs"][0];
+    assert_eq!(output["how"], "rewritten");
+    assert_eq!(output["estimated"], false);
+    let bytes = std::fs::metadata(out_dir.join("p1.parquet")).unwrap().len();
+    assert_eq!(output["bytes"], bytes);
+
+    // The output exists now: a second run is refused, and changes nothing.
+    let out = run(&args);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(stderr(&out).contains("already exist"), "{}", stderr(&out));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        std::fs::metadata(out_dir.join("p1.parquet")).unwrap().len(),
+        bytes
+    );
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 1);
+}
+
+#[test]
+fn write_that_needs_reencoding_exits_1() {
+    let fx = Fixture::new();
+    let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
+    let out_dir = fx.path("out");
+    std::fs::create_dir(&out_dir).unwrap();
+    let out = run(&[
+        "write",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--name",
+        "p{}.parquet",
+        "--compression",
+        "zstd(3)",
+        a.to_str().unwrap(),
     ]);
     let err = stderr(&out);
-    assert!(err.contains("planned 1 output(s)"), "{err}");
-    assert!(err.contains("writing is not implemented yet"), "{err}");
     assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("re-encoding (pass 1) is not implemented yet"),
+        "{err}"
+    );
     assert!(out.stdout.is_empty());
+    assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
 }

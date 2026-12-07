@@ -5,7 +5,8 @@
 //! is an empty row group), with the writer settings a test needs: `sorting_columns`, codec,
 //! statistics, page index, bloom filters, key-value metadata, writer version. [`events`]
 //! builds batches of a general-purpose table with a timestamp, an id, a `string_view` body (so
-//! `ARROW:schema` matters), a list and a struct. [`Fixture`] owns a temporary directory to put
+//! `ARROW:schema` matters), a list and a struct; [`events_nulls`] the same with nulls in the
+//! nullable columns but the timestamp. [`Fixture`] owns a temporary directory to put
 //! files in. [`tamper`] edits a written file's bytes for the cases no writer produces.
 
 #![allow(dead_code)]
@@ -287,22 +288,44 @@ pub fn events(ts: &[i64], first_id: i64) -> RecordBatch {
 
 /// Like [`events`], with nulls where `ts` has `None`.
 pub fn events_opt(ts: &[Option<i64>], first_id: i64) -> RecordBatch {
+    events_with(ts, first_id, false)
+}
+
+/// Like [`events`], with nulls in the other nullable columns: `body` where the id is a multiple
+/// of 3, `tags` of 4, and `meta` of 5.
+pub fn events_nulls(ts: &[i64], first_id: i64) -> RecordBatch {
+    events_with(
+        &ts.iter().copied().map(Some).collect::<Vec<_>>(),
+        first_id,
+        true,
+    )
+}
+
+fn events_with(ts: &[Option<i64>], first_id: i64, nulls: bool) -> RecordBatch {
     let n = ts.len();
     let ids: Vec<i64> = (first_id..first_id + n as i64).collect();
+    let null_at = |i: i64, every: i64| nulls && i % every == 0;
     let body: StringViewArray = ids
         .iter()
-        .map(|i| Some(format!("message body {i}")))
+        .map(|&i| (!null_at(i, 3)).then(|| format!("message body {i}")))
         .collect();
     let mut tags = ListBuilder::new(StringBuilder::new()).with_field(Arc::new(Field::new(
         "element",
         DataType::Utf8,
         true,
     )));
-    for i in &ids {
+    for &i in &ids {
+        if null_at(i, 4) {
+            tags.append(false);
+            continue;
+        }
         tags.values().append_value(format!("tag{}", i % 3));
         tags.values().append_value("all");
         tags.append(true);
     }
+    let meta_nulls = nulls.then(|| {
+        arrow_buffer::NullBuffer::from(ids.iter().map(|&i| !null_at(i, 5)).collect::<Vec<_>>())
+    });
     let meta = StructArray::new(
         match events_schema().field(4).data_type() {
             DataType::Struct(f) => f.clone(),
@@ -314,7 +337,7 @@ pub fn events_opt(ts: &[Option<i64>], first_id: i64) -> RecordBatch {
             )) as ArrayRef,
             Arc::new(Int32Array::from_iter_values(ids.iter().map(|i| *i as i32))),
         ],
-        None,
+        meta_nulls,
     );
     RecordBatch::try_new(
         events_schema(),

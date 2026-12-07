@@ -78,8 +78,10 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
   data order. Kept and rewritten outputs alike take their index. `plan` takes `--name` too, to
   name the outputs in its manifest.
 - The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
-  output, giving its name, row groups, bytes and seconds. `plan` prints a summary line and the
-  warnings there instead.
+  output once it is written and verified, giving its name, how it was made, row groups, bytes
+  and seconds (`wrote part01.parquet (rewritten): 35 row group(s), 157286400 bytes, 2.31s`).
+  `plan` prints a summary line and the warnings there instead. `write` prints the manifest
+  after the outputs are renamed into place.
 
 ### Options
 
@@ -123,14 +125,17 @@ needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
 | Code | Meaning |
 |---|---|
 | 0 | every output written, verified and renamed into place (or no output, because every input was empty) |
-| 2 | usage error |
-| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet |
+| 1 | a stage this build does not implement yet: re-encoding (pass 1), refused before anything is written |
+| 2 | usage error, including an output's final or temp name already existing in `--out-dir` |
+| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet, column orders the writer can't reproduce (`write` only, see "Metadata"), an input that changed since its footer was read |
 | 4 | verification failed |
 | 5 | I/O error, or out of space |
 | 130 / 143 | interrupted (SIGINT / SIGTERM) |
 
 On any non-zero exit, no file of the run is left under a final name, and every temp and staging
-file is removed.
+file is removed. Two exceptions: a second SIGINT or SIGTERM ends the process without cleaning
+up (see "Writing"), and if the manifest can't be written once the outputs are in place, the
+exit is 5 and the error says the outputs are in place.
 
 ## Inputs
 
@@ -139,7 +144,10 @@ file is removed.
   order, with the same types). Nested types (lists, structs, maps) are supported.
 - **File-level metadata** must agree across inputs: every key-value entry (including
   `ARROW:schema`) and the column orders. Otherwise the run is refused. Key-value entries
-  compare as a set: their order may differ, and the outputs take the first input's.
+  compare as a set: their order may differ, and the outputs take the first input's. The one
+  entry not compared is this tool's record of source writers, `parquet-resize.source_created_by`
+  (see "Metadata"): a previous run's rewritten outputs have it and the files it kept don't, and
+  a rerun over both must be accepted.
 - **Encrypted inputs** are refused: an encrypted footer (`PARE` magic), and plaintext-footer
   mode, which the footer shows by an `encryption_algorithm` or encrypted column metadata.
 - **The same file twice** (by device and inode, so also through a hard link or symlink) is
@@ -324,7 +332,9 @@ did.
 
 - **Per chunk** (statistics, page index, bloom filter, size statistics), each output chunk
   carries its source's features:
-  - A byte-copied chunk takes them verbatim. `append_column` shifts the offsets.
+  - A byte-copied chunk takes them verbatim. `append_column` shifts the offsets. Its bloom
+    filter is parsed from the source and written again after its row group: the same header
+    fields and bitset, at a new offset.
   - A chunk re-encoded one to one (a codec change) has the same values. Its bloom filter is
     copied as is, and the writer rebuilds its statistics and page index.
   - A resized chunk gets a feature only if **all** of its source chunks had it, and it is
@@ -336,15 +346,37 @@ did.
     outputs. That is valid Parquet.
 - **Per row group:** `sorting_columns` is the order in force (see "Declared sort order"). Set
   it through `WriterProperties::set_sorting_columns`: arrow-rs stamps the properties' value on
-  every row group it closes, so default properties would erase it.
+  every row group it closes, so default properties would erase it. arrow-rs also computes
+  `total_byte_size` itself, as the sum of the chunks' `total_uncompressed_size`
+  (`findings.md`). That equals the source's for sources written by arrow-rs, the first
+  workload's writer; a writer that computes it otherwise gets the sum in the outputs.
 - **Per file:**
-  - key-value metadata is copied verbatim. `ARROW:schema` matters most: without it, Arrow
-    readers fall back to default types, e.g. `Utf8` for `string_view`;
-  - the column orders are copied;
+  - key-value metadata is copied verbatim, the first input's entries in its order.
+    `ARROW:schema` matters most: without it, Arrow readers fall back to default types, e.g.
+    `Utf8` for `string_view`. The writer is a plain `SerializedFileWriter`, which adds no entry
+    of its own (`ArrowWriter` would write its own `ARROW:schema`);
+  - the column orders are the inputs'. arrow-rs derives every output's column orders from the
+    schema (`ColumnOrder::column_order_for_type`) and has no way to write others, so `write`
+    refuses inputs (exit 3) whose column orders differ from those, including inputs that
+    declare none: their statistics would then be read in an order they may not follow. Inputs
+    written by arrow-rs always match;
   - the writer version is `PARQUET_2_0` if every input's is;
   - `path_in_schema` is still written (arrow-rs's default; some readers require it);
-  - `created_by` names this tool and its version, and the inputs' `created_by` is recorded in
-    a key-value entry.
+  - `created_by` is `parquet-resize version <version>`, in the `<application> version
+    <version>` form readers parse: parquet-java ignores binary statistics in files whose
+    `created_by` it can't parse (`CorruptStatistics.shouldIgnoreStatistics`);
+  - the inputs' writers are recorded in the key-value entry `parquet-resize.source_created_by`,
+    a JSON array of strings: every writer the inputs' own such entries list, then each input's
+    `created_by`, distinct, in input order. This tool's own `created_by` is not listed, since
+    an input it wrote records its sources already, so a rerun over its outputs records the
+    same writers. The entry replaces the first input's in place, or comes last. With nothing
+    to record there is no entry. Every rewritten output of a run carries the same value; kept
+    files keep their own metadata, with or without the entry.
+  - Arrow readers expose every key-value entry but `ARROW:schema` as schema metadata, so the
+    entry shows there. DataFusion clears schema metadata before merging file schemas by
+    default; with that off, files with different values for one key fail to merge
+    (`findings.md`). Within one run's rewritten outputs the value never differs; a file kept
+    from an earlier run may carry another.
 
 ## Memory and threads
 
@@ -360,7 +392,10 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   room for what the budget doesn't count (the binary, thread stacks, the allocator's retained
   memory, footers, the copy buffer) below the point where the cgroup kills.
 - **Copying** (pass 2, kept files) streams through a fixed buffer, and never holds a chunk or a
-  page.
+  page. A chunk is read through a 1 MiB buffer and `io::copy`'s own 8 KiB one, and written
+  through a 1 MiB `BufWriter` (`findings.md`). What a copy holds besides is metadata: the
+  source's footer and page index, one row group's bloom filters until they are written after
+  it, and the output's footer as it grows.
 - **Decoding** reads one page whole, and nothing avoids that. A page costs about 2–3 × its
   uncompressed size: the compressed bytes, the decompressed bytes, and the Arrow array
   (`findings.md`). Before writing anything, the tool refuses the run if the largest page to be
@@ -378,8 +413,11 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   only what it needs per row group (sizes and sort-column statistics). Each input's full footer
   and page index is read again when that input is copied. Keep at most one input open at a
   time; months have up to ~115 inputs.
-- **Free space.** At the start, the tool estimates the space it needs (outputs not kept, plus
-  staging) and refuses if `--out-dir` or `--staging-dir` falls short.
+- **Free space.** At the start, the tool estimates the space it needs and refuses (exit 5) if
+  `--out-dir` or `--staging-dir` falls short: in `--out-dir`, the rewritten outputs' estimated
+  sizes (see "Planning", step 5) plus the kept files on another filesystem, which are copied;
+  in `--staging-dir`, what is staged. Free space is `statvfs`'s blocks available to an
+  unprivileged process. Needs of two directories on one filesystem add up.
 
 ## Writing
 
@@ -389,19 +427,38 @@ ColumnCloseResult)`. It streams a chunk's bytes from `reader.get_read(offset)` t
 locations (`file/writer.rs`). arrow-rs's `parquet-concat` (`src/bin/parquet-concat.rs`) builds
 the `ColumnCloseResult` from a source footer, with its column index, offset index and bloom
 filter. It is the starting point, but it writes with default `WriterProperties`, which loses the
-metadata above. Read footers with `PageIndexPolicy::Required` when the inputs have a page index.
+metadata above, and it drops a bloom filter it can't read, where this tool refuses the input.
+
+- **Sources.** A unit is copied from a row group of an input, or of a staging file once pass 1
+  has written one. Outputs are written in order, and their units in order, so inputs are read
+  in order. At most one source is open at a time, with its footer and page index, read again
+  when the copy reaches it: with `PageIndexPolicy::Required` when its planning summary showed
+  an offset index on every chunk, so a page index gone missing fails the read, and `Optional`
+  otherwise. A source whose size, row-group count or row counts differ from what was planned
+  has changed since, and refuses the run (exit 3).
+- **Hashing.** The reader handed to `append_column` hashes (xxh3, 64-bit) exactly the bytes it
+  returns, so each chunk is hashed as it is copied, and read once.
 
 **Files on disk.**
-- Refuse to start if any final name already exists in `--out-dir`.
-- Each rewritten output is written through a `BufWriter` to a temp name (`.<name>.tmp`), then
-  fsynced.
-- Each kept file is **hard-linked** to a temp name in `--out-dir`. Across filesystems, the
-  fallback is a reflink copy, then a byte copy. The input is never moved or modified.
-- When every output has been written and verified, each is renamed to its final name, and the
-  directory is fsynced. Renaming is all or nothing: until the last output is verified, none has
-  a final name.
-- On an error or a signal, the tool stops at the next chunk boundary, removes every temp and
-  staging file, and exits with the codes above.
+- Before anything is written, refuse (exit 2) if any output's final name, or its temp name
+  `.<name>.tmp`, exists in `--out-dir`: a final name is never replaced, and a temp name is
+  either another run's or left by a run that was killed, which the caller removes. Temp files
+  are created exclusively (`O_EXCL`), so a race loses rather than overwrites.
+- Each rewritten output is written through a `BufWriter` to its temp name, then fsynced and
+  verified, before the next output is started.
+- Each kept file is **hard-linked** to its temp name, following a symlinked input to its file.
+  Where a hard link isn't possible (another filesystem, or one without hard links), the
+  fallback is a reflink copy (`FICLONE`), then a byte copy, hashed as it is read, and fsynced.
+  The input is never moved or modified.
+- When every output has been written and verified, each is renamed to its final name in
+  order, with `RENAME_NOREPLACE` so a file that appeared under the name meanwhile is never
+  replaced, and the directory is fsynced. Renaming is all or nothing: until the last output is
+  verified, none has a final name. If a rename or the directory fsync fails, the renames
+  already done are undone (renamed back, or removed if that fails too).
+- On an error or a signal, the tool stops at the next chunk boundary (a long copy within one
+  buffer), removes every temp and staging file, and exits with the codes above. SIGINT and
+  SIGTERM set a flag the run checks; a second signal while the first is handled exits at once
+  with the same code, without cleaning up.
 
 ## Verifying
 
@@ -416,16 +473,30 @@ anything is renamed.
   arrays: values and nulls, not bytes) of each input run as it decodes it. It then decodes the
   staging file and hashes it the same way. The two must match. Pass 2's copies from staging are
   then covered by chunk hashes.
-- **Kept files.** A hard link or reflink is the same bytes. A byte-copy fallback is hashed like
-  any copy.
-- **Per output:**
+- **Kept files.** A hard link or reflink is the same bytes: a hard link is checked to be the
+  input's inode, a reflink to have its size. A byte-copy fallback is hashed like any copy, and
+  re-hashed in full.
+- **Per output**, as soon as it is written:
+  - the size is what was written, and the footer and page index parse;
+  - the schema, `created_by`, key-value metadata, writer version and column orders are the
+    ones intended (see "Metadata");
   - rows equal the sum of the source row groups' rows, and the row-group count matches;
-  - a copied row group's `num_rows`, `total_byte_size` and per-column statistics equal its
-    source's;
-  - where a page index is present, it parses, and the offset index's first page offset equals
-    the chunk's dictionary or data offset.
-- **Across outputs**, with an order in force: the max of the first sort column in file k <
-  its min in file k+1.
+  - a copied row group's `num_rows` equals its source's, its `total_byte_size` is the sum of its
+    source chunks' `total_uncompressed_size` (see "Metadata"), and it declares the
+    `sorting_columns` planned;
+  - each copied chunk's codec, encodings, sizes, value count, statistics, page encoding
+    statistics and size statistics equal its source's; its dictionary and data page offsets
+    are its source's shifted by where it now starts; it has a bloom filter exactly when its
+    source had one;
+  - its column index equals its source's, or both are absent; its offset index is its source's
+    with every page offset shifted, or both are absent, and the first page offset equals the
+    chunk's dictionary or data page offset.
+- **Across outputs**, kept ones included, with an order in force: the max of the first sort
+  column in file k < its min in file k+1. A rewritten output's bounds come from its own footer's
+  statistics; a kept file's from its input's.
+
+Verification reads each output once, through a fixed buffer, and does constant work per chunk,
+so it stays linear in the row-group count. A failure is exit 4.
 
 ## Manifest
 
@@ -470,7 +541,8 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
 - `name` is null in `plan` without `--name`.
 - `how` is `rewritten`, or, for a kept file, `hardlink`, `reflink` or `copy`. In `plan`, which
   can't know yet how a kept file will be placed (that depends on the output's filesystem), a
-  kept file's `how` is `kept`.
+  kept file's `how` is `kept`. In `write`, every output's `bytes` is its file's size, and
+  `estimated` is false.
 - `estimated` is true when any of the output's figures is an estimate. A kept file's are exact.
   In `plan`, a rewritten output's `bytes` is always an estimate (see "Planning", step 5). Where
   it holds re-encoded row groups, `plan` also estimates its `row_groups`,
