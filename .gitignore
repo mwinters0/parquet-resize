@@ -1,4 +1,6 @@
 /target
+# release/build.sh's output.
+/dist
 # The global gitignore excludes mise.toml; this repo pins its tools there, so it is committed.
 !/mise.toml
 # Agent worktrees.

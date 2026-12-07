@@ -1,0 +1,64 @@
+# The release build (docs/spec.md, "Building and shipping"). Built by `release/build.sh`, which
+# passes the build arguments and names the targets:
+#   binary  the x86_64-unknown-linux-gnu binary alone, exported to dist/
+#   image   the binary on distroless/cc, ghcr.io/mwinters0/parquet-resize:<version>
+#
+# **These two digests pin what a release links and runs on.** The binary links glibc dynamically,
+# so the Debian image's glibc is the oldest one the binary runs on, and the runtime image must
+# carry a glibc at least as new: both are Debian 13 (trixie), glibc 2.41 (docs/findings.md,
+# "The release's glibc"). `bin/contained` runs the binary in the same Debian image. Bump both
+# together, and re-check the glibc versions as findings.md says.
+ARG DEBIAN=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG DISTROLESS=gcr.io/distroless/cc-debian13@sha256:2ff50a5ca32d33e00b1889977ea63e1baec14ae20cc6e0d4eb7559cf788934a0
+
+FROM ${DEBIAN} AS build
+
+# apt reads the snapshot the image was built from, which the image records as a comment beside
+# each live URI, so the C compiler and the crt objects linked into the binary are the digest's
+# day's, not whatever the archive serves today. The snapshot's Release files have expired by
+# design, hence Check-Valid-Until=false.
+RUN set -eu; \
+    f=/etc/apt/sources.list.d/debian.sources; \
+    sed -i 's|^# \(http://snapshot\.debian\.org/archive/[a-z-]*/[0-9]*T[0-9]*Z\)$|URIs: \1|; /^URIs: http:\/\/deb\.debian\.org/d' "$f"; \
+    test "$(grep -c '^URIs: http://snapshot\.debian\.org/' "$f")" -eq 2; \
+    printf '%s\n' 'Acquire::Check-Valid-Until "false";' 'Acquire::Retries "5";' \
+        > /etc/apt/apt.conf.d/99snapshot; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates gcc libc6-dev rustup; \
+    rm -rf /var/lib/apt/lists/*
+
+# The Rust that mise.toml pins (`release/build.sh` reads it from there).
+ARG RUST_VERSION
+ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
+RUN test -n "${RUST_VERSION}" \
+    && rustup toolchain install "${RUST_VERSION}" --profile minimal \
+    && rustup default "${RUST_VERSION}" \
+    && rustc --version
+
+WORKDIR /src
+COPY Cargo.toml Cargo.lock ./
+COPY src ./src
+# The registry and the target directory are cache mounts, so a rebuild on the same machine
+# recompiles only what changed. They are not part of any layer, hence the copy to /out.
+RUN --mount=type=cache,id=parquet-resize-registry,target=/usr/local/cargo/registry \
+    --mount=type=cache,id=parquet-resize-target,target=/src/target \
+    cargo build --release --locked --target x86_64-unknown-linux-gnu \
+    && install -D -m 0755 target/x86_64-unknown-linux-gnu/release/parquet-resize /out/parquet-resize
+
+FROM scratch AS binary
+COPY --from=build /out/parquet-resize /parquet-resize
+
+FROM ${DISTROLESS} AS image
+COPY --from=build /out/parquet-resize /usr/local/bin/parquet-resize
+COPY LICENSE /usr/share/doc/parquet-resize/LICENSE
+# Root by default, as distroless's is: a fixed unprivileged user could not write into a mounted
+# directory it does not own. Callers pass --user.
+ENTRYPOINT ["/usr/local/bin/parquet-resize"]
+ARG VERSION
+ARG REVISION
+LABEL org.opencontainers.image.title="parquet-resize" \
+      org.opencontainers.image.description="Rewrite an ordered run of Parquet files into files of a target size" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.revision="${REVISION}" \
+      org.opencontainers.image.source="https://github.com/mwinters0/parquet-resize" \
+      org.opencontainers.image.licenses="Apache-2.0"
