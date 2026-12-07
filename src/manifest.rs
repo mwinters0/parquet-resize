@@ -98,8 +98,9 @@ pub struct OutputEntry {
     pub rows: u64,
     pub row_groups: usize,
     pub max_row_group_uncompressed: u64,
-    /// The largest uncompressed page that writing the output reads, as well as footers bound
-    /// it ([`crate::plan::page_bound`]): of its copied row groups, and of the source row groups
+    /// The largest uncompressed page that writing the output reads, as well as footers and,
+    /// for chunks too large to bound that way, page headers bound it
+    /// ([`crate::plan::page_bound`]): of its copied row groups, and of the source row groups
     /// its re-encoded ones are decoded from.
     pub max_page_uncompressed: u64,
     /// The first sort column's minimum, with an order in force.
@@ -152,6 +153,18 @@ pub struct WarningEntry {
 impl Manifest {
     /// The manifest of `plan`, with `how` `kept` for kept inputs.
     pub fn from_plan(plan: &Plan, inputs: &Inputs, options: &Options, limits: &Limits) -> Self {
+        Manifest::from_plan_staged(plan, inputs, options, limits, &[])
+    }
+
+    /// The manifest of `plan` once pass 1 has staged its decode runs: `staging[r]` is decode
+    /// run `r`'s staging file, which the sources it holds name.
+    pub fn from_plan_staged(
+        plan: &Plan,
+        inputs: &Inputs,
+        options: &Options,
+        limits: &Limits,
+        staging: &[String],
+    ) -> Self {
         let order = inputs.order.as_ref();
         let settings = Settings {
             file_target: options.file_size.target,
@@ -271,7 +284,7 @@ impl Manifest {
                                 .unwrap_or(0),
                             sort_min,
                             sort_max,
-                            sources: sources(units),
+                            sources: sources(units, staging),
                         }
                     }
                 }
@@ -330,8 +343,9 @@ impl Manifest {
 
 /// An output's sources: consecutive units from the same input, with the same mode (and, for
 /// re-encoded ones, the same decode run), as one entry. A source row group split across staged
-/// row groups is listed once per entry.
-fn sources(units: &[PlanUnit]) -> Vec<SourceEntry> {
+/// row groups is listed once per entry. A re-encoded entry names decode run `r`'s staging file,
+/// `staging[r]`, if there is one.
+fn sources(units: &[PlanUnit], staging: &[String]) -> Vec<SourceEntry> {
     let mut out: Vec<(Option<usize>, SourceEntry)> = Vec::new();
     for u in units {
         let (mode, run) = match u.source {
@@ -351,7 +365,7 @@ fn sources(units: &[PlanUnit]) -> Vec<SourceEntry> {
                         input: id.input,
                         row_groups: vec![id.row_group],
                         mode,
-                        staging: None,
+                        staging: run.and_then(|r| staging.get(r).cloned()),
                     },
                 )),
             }

@@ -391,17 +391,13 @@ fn build_units(
     (units, slots)
 }
 
-/// An upper bound on the uncompressed size of any page in row group `rg`, from its footer: the
-/// largest chunk's `total_uncompressed_size`. For a chunk with a single page that is the page's
-/// size, give or take its header and a dictionary page; for a chunk of many pages it can be far
-/// above the largest page, because the offset index records pages' compressed sizes only. Page
-/// headers, read when a chunk is decoded, would give the exact figure.
+/// An upper bound on the uncompressed size of any page in row group `rg`: the largest of its
+/// chunks' page bounds ([`crate::footers::ChunkSummary::max_page`]). A chunk's bound is its
+/// `total_uncompressed_size`, which for a chunk of one page is that page's size give or take
+/// its header and a dictionary page, unless that bound times three exceeds the memory budget,
+/// in which case it is the largest `uncompressed_page_size` its page headers give.
 pub fn page_bound(rg: &RowGroupSummary) -> u64 {
-    rg.chunks
-        .iter()
-        .map(|c| c.uncompressed_bytes)
-        .max()
-        .unwrap_or(0)
+    rg.chunks.iter().map(|c| c.max_page).max().unwrap_or(0)
 }
 
 /// `plan`'s estimate of what each decode run writes into staging:

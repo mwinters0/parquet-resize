@@ -36,8 +36,8 @@ use parquet::bloom_filter::Sbbf;
 use parquet::column::writer::ColumnCloseResult;
 use parquet::errors::ParquetError;
 use parquet::file::metadata::{
-    ColumnChunkMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
-    SortingColumn,
+    ColumnChunkMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataOptions,
+    ParquetMetaDataReader, SortingColumn,
 };
 use parquet::file::page_index::column_index::ColumnIndexMetaData;
 use parquet::file::page_index::offset_index::OffsetIndexMetaData;
@@ -261,7 +261,9 @@ impl Sources {
             UnitSource::Copy(id) => Ok((SourceId::Input(id.input), id.row_group)),
             UnitSource::Staged { run, index } => match self.staging.get(run) {
                 Some(Some(_)) => Ok((SourceId::Staging(run), index)),
-                _ => Err(Error::NotImplemented("re-encoding (pass 1)")),
+                _ => Err(Error::Verification(format!(
+                    "decode run {run} has no staging file to copy its row group {index} from"
+                ))),
             },
         }
     }
@@ -275,6 +277,13 @@ impl Sources {
                 .expect("a staging source is located only once set"),
         }
     }
+}
+
+/// What footers are read with when chunks are copied and checked: everything, the page
+/// encoding statistics in full (by default the reader keeps only the data pages' encodings, as a
+/// mask, and `append_column` carries only the full form over; `findings.md`).
+pub fn full_metadata() -> ParquetMetaDataOptions {
+    ParquetMetaDataOptions::new().with_encoding_stats_as_mask(false)
 }
 
 /// An open source: the file, and its footer with its page index.
@@ -324,6 +333,7 @@ impl Reader {
         }
         let metadata = ParquetMetaDataReader::new()
             .with_page_index_policy(source.page_index)
+            .with_metadata_options(Some(full_metadata()))
             .parse_and_finish(&file)
             .map_err(|e| {
                 Error::Refused(format!(
@@ -428,7 +438,7 @@ pub struct WrittenOutput {
 }
 
 /// A Parquet error while writing `path`, as an I/O error (exit 5).
-fn write_error(path: &Path, what: &str, e: ParquetError) -> Error {
+pub(crate) fn write_error(path: &Path, what: &str, e: ParquetError) -> Error {
     let error = match e {
         ParquetError::External(inner) => match inner.downcast::<io::Error>() {
             Ok(io) => *io,

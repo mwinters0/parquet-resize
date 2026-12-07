@@ -1,14 +1,15 @@
 //! `parquet-resize`: rewrite an ordered run of Parquet files into files of a target size.
 //!
-//! The design is `docs/spec.md`. In outline: read every input's footer ([`footers`]), plan which
-//! files are kept and where the others are cut ([`plan`]), re-encode what must be re-encoded
-//! into staging ([`normalize`]), assemble the outputs by byte copy ([`assemble`]), verify them
-//! ([`verify`]), and rename them into place all at once ([`write`] runs these, with [`files`]
-//! for what touches the filesystem). [`limits`] discovers the memory and CPU limits that
-//! re-encoding budgets against, and [`manifest`] reports the plan as JSON. [`cli`] parses the
-//! command line into [`Options`], [`sort`] holds the sort order in force and its comparisons,
-//! [`hash`] the chunk hashes, [`signals`] the stop flag SIGINT and SIGTERM set, and [`error`]
-//! the error type and its exit codes.
+//! The design is `docs/spec.md`. In outline: read every input's footer ([`footers`], with
+//! [`pages`] for the page headers of chunks too large to bound otherwise), plan which files are
+//! kept and where the others are cut ([`plan`]), re-encode what must be re-encoded into staging
+//! ([`normalize`]), assemble the outputs by byte copy ([`assemble`]), verify them ([`verify`]),
+//! and rename them into place all at once ([`write`] runs these, with [`files`] for what
+//! touches the filesystem). [`limits`] discovers the memory and CPU limits that re-encoding
+//! budgets against, and [`manifest`] reports the plan as JSON. [`cli`] parses the command line
+//! into [`Options`], [`sort`] holds the sort order in force and its comparisons, [`hash`] the
+//! chunk hashes, [`value_hash`] the hash of decoded values, [`signals`] the stop flag SIGINT and
+//! SIGTERM set, and [`error`] the error type and its exit codes.
 
 pub mod assemble;
 pub mod cli;
@@ -20,9 +21,12 @@ pub mod limits;
 pub mod manifest;
 pub mod normalize;
 pub mod options;
+pub mod pages;
 pub mod plan;
 pub mod signals;
 pub mod sort;
+pub(crate) mod thrift;
+pub mod value_hash;
 pub mod verify;
 pub mod write;
 
@@ -32,7 +36,13 @@ pub use options::Options;
 /// Runs `plan` or `write` with validated options. The manifest goes to stdout or
 /// `--manifest`; progress and warnings go to stderr.
 pub fn run(options: &Options) -> Result<()> {
-    let inputs = footers::read_inputs(&options.inputs, &options.sort)?;
+    let limits = limits::Limits::discover(
+        options.memory_limit,
+        options.threads.map(std::num::NonZeroUsize::get),
+    )
+    .map_err(|e| Error::Usage(e.to_string()))?;
+    let inputs =
+        footers::read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
     let row_groups = inputs.non_empty_row_groups().count();
     let rows: u64 = inputs.files.iter().map(|f| f.rows).sum();
     let order = match &inputs.order {
@@ -44,13 +54,9 @@ pub fn run(options: &Options) -> Result<()> {
          {order}",
         inputs.files.len()
     );
-    let limits = limits::Limits::discover(
-        options.memory_limit,
-        options.threads.map(std::num::NonZeroUsize::get),
-    )
-    .map_err(|e| Error::Usage(e.to_string()))?;
 
     let plan = plan::Plan::estimate(&inputs, options);
+    normalize::check_codecs(&inputs, &plan.classification, options)?;
     for w in &plan.warnings {
         eprintln!("parquet-resize: warning: {}", w.detail);
     }
@@ -78,8 +84,8 @@ pub fn run(options: &Options) -> Result<()> {
                 context: "can't install the SIGINT and SIGTERM handlers".into(),
                 error,
             })?;
-            let manifest = write::write(&inputs, options, w, &plan, &limits, &stop, &mut |p| {
-                eprintln!("parquet-resize: {p}")
+            let manifest = write::write(&inputs, options, w, &plan, &limits, &stop, &mut |e| {
+                eprintln!("parquet-resize: {e}")
             })?;
             eprintln!(
                 "parquet-resize: verified {} output(s) and renamed them into {}",

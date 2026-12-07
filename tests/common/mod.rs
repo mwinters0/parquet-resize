@@ -156,6 +156,15 @@ impl FileBuilder {
         self.props(|p| p.set_column_bloom_filter_enabled(path, true))
     }
 
+    /// Writes the leaf column at dotted `path` without a dictionary, in `encoding`.
+    pub fn encoding(self, path: &str, encoding: parquet::basic::Encoding) -> Self {
+        let path = column_path(path);
+        self.props(|p| {
+            p.set_column_dictionary_enabled(path.clone(), false)
+                .set_column_encoding(path, encoding)
+        })
+    }
+
     /// Writes with `version` (the file metadata's version and the data page format).
     pub fn writer_version(self, version: WriterVersion) -> Self {
         self.props(|p| p.set_writer_version(version))
@@ -350,6 +359,13 @@ fn events_with(ts: &[Option<i64>], first_id: i64, nulls: bool) -> RecordBatch {
         ],
     )
     .unwrap()
+}
+
+/// `batch` (of the [`events`] table) with its `body` column replaced by `bodies`.
+pub fn with_bodies(batch: &RecordBatch, bodies: Vec<Option<String>>) -> RecordBatch {
+    let mut columns = batch.columns().to_vec();
+    columns[2] = Arc::new(StringViewArray::from(bodies));
+    RecordBatch::try_new(batch.schema(), columns).unwrap()
 }
 
 /// A builder for the [`events`] table.

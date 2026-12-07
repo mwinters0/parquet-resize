@@ -5,7 +5,7 @@
 //! `encryption_algorithm` (field 8) or `footer_signing_key_metadata` (field 9), and its
 //! encrypted column chunks carry `crypto_metadata` (field 8) or `encrypted_column_metadata`
 //! (field 9). The `parquet` crate built without its `encryption` feature skips those fields
-//! silently, so this module walks the footer's Thrift compact encoding for them: the top-level
+//! silently, so this module walks the footer's Thrift compact encoding ([`crate::thrift`]) for them: the top-level
 //! fields, and each `RowGroup`'s `ColumnChunk`s. Everything else is skipped by type.
 
 /// Where a footer shows encryption.
@@ -17,31 +17,15 @@ pub(super) enum Encryption {
     Column { row_group: usize, column: usize },
 }
 
-// Thrift compact-protocol type codes.
-const BOOL_TRUE: u8 = 1;
-const BOOL_FALSE: u8 = 2;
-const BYTE: u8 = 3;
-const I16: u8 = 4;
-const I32: u8 = 5;
-const I64: u8 = 6;
-const DOUBLE: u8 = 7;
-const BINARY: u8 = 8;
-const LIST: u8 = 9;
-const SET: u8 = 10;
-const MAP: u8 = 11;
-const STRUCT: u8 = 12;
-const UUID: u8 = 13;
-
-/// Nesting deeper than this is refused as corrupt; Parquet's footer nests a few levels.
-const MAX_DEPTH: u32 = 64;
+use crate::thrift::{Cursor, LIST, STRUCT};
 
 /// Scans a serialized `FileMetaData` (the footer without its trailing length and magic) for
 /// encryption. Fails if the bytes are not a well-formed Thrift struct as far as it reads.
 pub(super) fn find(footer: &[u8]) -> Result<Option<Encryption>, String> {
-    let mut c = Cursor {
-        buf: footer,
-        pos: 0,
-    };
+    find_in(&mut Cursor::new(footer)).map_err(|e| e.to_string())
+}
+
+fn find_in(c: &mut Cursor) -> Result<Option<Encryption>, crate::thrift::ThriftError> {
     let mut last = 0;
     while let Some((id, ty)) = c.field_header(&mut last)? {
         match (id, ty) {
@@ -51,7 +35,7 @@ pub(super) fn find(footer: &[u8]) -> Result<Option<Encryption>, String> {
                 for row_group in 0..n {
                     if elem != STRUCT {
                         c.skip_element(elem, 1)?;
-                    } else if let Some(column) = c.row_group()? {
+                    } else if let Some(column) = read_row_group(c)? {
                         return Ok(Some(Encryption::Column { row_group, column }));
                     }
                 }
@@ -62,156 +46,42 @@ pub(super) fn find(footer: &[u8]) -> Result<Option<Encryption>, String> {
     Ok(None)
 }
 
-struct Cursor<'a> {
-    buf: &'a [u8],
-    pos: usize,
+/// Reads a `RowGroup`, returning the first of its columns whose chunk is encrypted.
+fn read_row_group(c: &mut Cursor) -> Result<Option<usize>, crate::thrift::ThriftError> {
+    let mut last = 0;
+    let mut found = None;
+    while let Some((id, ty)) = c.field_header(&mut last)? {
+        if id == 1 && ty == LIST {
+            let (n, elem) = c.list_header()?;
+            for column in 0..n {
+                if elem != STRUCT {
+                    c.skip_element(elem, 3)?;
+                } else if read_column_chunk(c)? && found.is_none() {
+                    found = Some(column);
+                }
+            }
+        } else {
+            c.skip(ty, 2)?;
+        }
+    }
+    Ok(found)
 }
 
-impl Cursor<'_> {
-    fn byte(&mut self) -> Result<u8, String> {
-        let b = *self
-            .buf
-            .get(self.pos)
-            .ok_or("the footer ends in the middle of a value")?;
-        self.pos += 1;
-        Ok(b)
+/// Reads a `ColumnChunk`, returning whether it carries encryption metadata.
+fn read_column_chunk(c: &mut Cursor) -> Result<bool, crate::thrift::ThriftError> {
+    let mut last = 0;
+    let mut encrypted = false;
+    while let Some((id, ty)) = c.field_header(&mut last)? {
+        encrypted |= id == 8 || id == 9;
+        c.skip(ty, 3)?;
     }
-
-    fn advance(&mut self, n: u64) -> Result<(), String> {
-        let end = usize::try_from(n)
-            .ok()
-            .and_then(|n| self.pos.checked_add(n))
-            .filter(|&end| end <= self.buf.len())
-            .ok_or("the footer ends in the middle of a value")?;
-        self.pos = end;
-        Ok(())
-    }
-
-    fn varint(&mut self) -> Result<u64, String> {
-        let mut value = 0u64;
-        for shift in (0..64).step_by(7) {
-            let b = self.byte()?;
-            value |= u64::from(b & 0x7f) << shift;
-            if b & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err("a varint in the footer is too long".into())
-    }
-
-    /// The next field's id and type, or `None` at the struct's end.
-    fn field_header(&mut self, last: &mut i16) -> Result<Option<(i16, u8)>, String> {
-        let b = self.byte()?;
-        if b == 0 {
-            return Ok(None);
-        }
-        let ty = b & 0x0f;
-        let delta = i16::from(b >> 4);
-        let id = if delta == 0 {
-            let z = self.varint()?;
-            // zigzag
-            i16::try_from((z >> 1) as i64 ^ -((z & 1) as i64)).map_err(|_| "bad field id")?
-        } else {
-            last.checked_add(delta).ok_or("bad field id")?
-        };
-        *last = id;
-        Ok(Some((id, ty)))
-    }
-
-    fn list_header(&mut self) -> Result<(usize, u8), String> {
-        let b = self.byte()?;
-        let n = match b >> 4 {
-            15 => self.varint()?,
-            n => u64::from(n),
-        };
-        let n = usize::try_from(n).map_err(|_| "a list in the footer is too long")?;
-        Ok((n, b & 0x0f))
-    }
-
-    fn skip(&mut self, ty: u8, depth: u32) -> Result<(), String> {
-        if depth > MAX_DEPTH {
-            return Err("the footer nests too deeply".into());
-        }
-        match ty {
-            BOOL_TRUE | BOOL_FALSE => Ok(()),
-            BYTE => self.advance(1),
-            I16 | I32 | I64 => self.varint().map(drop),
-            DOUBLE => self.advance(8),
-            BINARY => {
-                let n = self.varint()?;
-                self.advance(n)
-            }
-            LIST | SET => {
-                let (n, elem) = self.list_header()?;
-                (0..n).try_for_each(|_| self.skip_element(elem, depth + 1))
-            }
-            MAP => {
-                let n = self.varint()?;
-                if n > 0 {
-                    let kv = self.byte()?;
-                    for _ in 0..n {
-                        self.skip_element(kv >> 4, depth + 1)?;
-                        self.skip_element(kv & 0x0f, depth + 1)?;
-                    }
-                }
-                Ok(())
-            }
-            STRUCT => {
-                let mut last = 0;
-                while let Some((_, t)) = self.field_header(&mut last)? {
-                    self.skip(t, depth + 1)?;
-                }
-                Ok(())
-            }
-            UUID => self.advance(16),
-            t => Err(format!("unknown Thrift type {t} in the footer")),
-        }
-    }
-
-    /// Skips a list, set or map element: booleans there take a byte each.
-    fn skip_element(&mut self, ty: u8, depth: u32) -> Result<(), String> {
-        match ty {
-            BOOL_TRUE | BOOL_FALSE => self.advance(1),
-            t => self.skip(t, depth),
-        }
-    }
-
-    /// Reads a `RowGroup`, returning the first of its columns whose chunk is encrypted.
-    fn row_group(&mut self) -> Result<Option<usize>, String> {
-        let mut last = 0;
-        let mut found = None;
-        while let Some((id, ty)) = self.field_header(&mut last)? {
-            if id == 1 && ty == LIST {
-                let (n, elem) = self.list_header()?;
-                for column in 0..n {
-                    if elem != STRUCT {
-                        self.skip_element(elem, 3)?;
-                    } else if self.column_chunk()? && found.is_none() {
-                        found = Some(column);
-                    }
-                }
-            } else {
-                self.skip(ty, 2)?;
-            }
-        }
-        Ok(found)
-    }
-
-    /// Reads a `ColumnChunk`, returning whether it carries encryption metadata.
-    fn column_chunk(&mut self) -> Result<bool, String> {
-        let mut last = 0;
-        let mut encrypted = false;
-        while let Some((id, ty)) = self.field_header(&mut last)? {
-            encrypted |= id == 8 || id == 9;
-            self.skip(ty, 3)?;
-        }
-        Ok(encrypted)
-    }
+    Ok(encrypted)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::thrift::{BINARY, BOOL_TRUE, DOUBLE, I32, I64, MAP};
 
     /// A short-form field header.
     fn field(delta: u8, ty: u8) -> u8 {

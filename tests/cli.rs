@@ -131,7 +131,7 @@ fn write_writes_the_outputs_and_prints_the_manifest() {
 }
 
 #[test]
-fn write_that_needs_reencoding_exits_1() {
+fn write_that_needs_resizing_exits_1() {
     let fx = Fixture::new();
     let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
     let out_dir = fx.path("out");
@@ -142,16 +142,45 @@ fn write_that_needs_reencoding_exits_1() {
         out_dir.to_str().unwrap(),
         "--name",
         "p{}.parquet",
-        "--compression",
-        "zstd(3)",
+        // Far below the row group's size: it is split.
+        "--row-group-target",
+        "4B",
+        "--row-group-min",
+        "1",
         a.to_str().unwrap(),
     ]);
     let err = stderr(&out);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("re-encoding (pass 1) is not implemented yet"),
+        err.contains("row-group resizing (pass 1) is not implemented yet"),
         "{err}"
     );
     assert!(out.stdout.is_empty());
     assert_eq!(std::fs::read_dir(&out_dir).unwrap().count(), 0);
+}
+
+#[test]
+fn resizing_a_codec_with_a_level_needs_compression_exit_2() {
+    let fx = Fixture::new();
+    let a = fx.write(
+        "a.parquet",
+        events_file()
+            .compression(parquet::basic::Compression::ZSTD(
+                parquet::basic::ZstdLevel::try_new(3).unwrap(),
+            ))
+            .row_group(events(&[1, 5], 0)),
+    );
+    // The row group is split, and its zstd level is not in the file.
+    let out = run(&[
+        "plan",
+        "--row-group-target",
+        "4B",
+        "--row-group-min",
+        "1",
+        a.to_str().unwrap(),
+    ]);
+    let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(2), "{err}");
+    assert!(err.contains("pass --compression"), "{err}");
+    assert!(out.stdout.is_empty());
 }

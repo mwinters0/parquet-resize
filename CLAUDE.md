@@ -62,6 +62,9 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
    placed and verified in order, then the rename. `files` holds what touches the filesystem
    (links, reflinks, temp files, the no-replace rename), `hash` the chunk hashes, and
    `signals` the stop flag SIGINT and SIGTERM set.
+8. Supporting modules: `pages` walks page headers to bound decoded page sizes, `thrift` reads
+   the compact protocol (page headers, encryption fields), and `value_hash` is pass 1's
+   batch-independent hash of decoded values.
 
 ## Invariants that shape every change
 

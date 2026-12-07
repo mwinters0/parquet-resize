@@ -164,6 +164,80 @@ Source: the crates.io copy of `parquet-60.2.0` in the local cargo registry. Line
 
 Re-check: read the lines named, and run `cargo nextest run --test write`.
 
+## arrow-rs `parquet` 60.2.0: page sizes, and what re-encoding relies on
+
+Source: the crates.io copy of `parquet-60.2.0` in the local cargo registry. Paths are under its
+`src/`.
+
+**What bounds a page's uncompressed size without reading it.**
+- The offset index records, per data page, `offset`, `compressed_page_size` (with its header)
+  and `first_row_index`, and nothing uncompressed (`file/page_index/offset_index.rs:22-30`).
+  Its optional `unencoded_byte_array_data_bytes` per page (`:47`, getter `:59`) counts a byte
+  array page's raw value bytes, not its encoded size, and exists only for `BYTE_ARRAY` columns
+  written with size statistics.
+- The chunk's `total_uncompressed_size` sums every page, headers and the dictionary page
+  included: an upper bound on each page, and exact (give or take those) for a chunk of one data
+  page. Its size statistics (`unencoded_byte_array_data_bytes`, level histograms) are chunk
+  totals.
+- `first_row_index` deltas give rows per page, which times a type's width bounds a page only for
+  flat, fixed-width columns; and values per page differ from rows for repeated columns.
+- Compressed sizes bound uncompressed ones only from below (by a codec's worst-case expansion),
+  and the workload's data compresses up to ~1000× (spec, "Things that will bite"), so no upper
+  bound comes from them.
+- Only the page header has `uncompressed_page_size`, and arrow-rs's `PageHeader` and Thrift
+  reader are `pub(crate)` (`file/metadata/thrift/mod.rs:1169`). The tool reads the three fields
+  it needs itself (`src/pages.rs`, over `src/thrift.rs`).
+
+Re-check: read those lines; `cargo nextest run --test reencode page_headers` builds an 8 MiB
+chunk of ~1 MiB pages and checks its bound from headers is a page's, not the chunk's.
+
+**Page encoding statistics are read as a mask by default, and the mask isn't written.** The
+footer decoder keeps `encoding_stats` as a bitmask of the data pages' encodings unless told
+otherwise (`ParquetMetaDataOptions`, `encoding_stats_as_mask: true`, `file/metadata/options.rs:90`).
+`append_column` carries over only the full list (`metadata.page_encoding_stats()`,
+`file/writer.rs:867`), and the footer writer writes only the full list
+(`file/metadata/thrift/mod.rs:1355`). A chunk copied from a footer read with the default options
+therefore loses its page encoding statistics. The tool reads the footers it copies from and
+verifies against with `with_encoding_stats_as_mask(false)`. Re-check: read those lines; the
+verification in `tests/write.rs` and `tests/reencode.rs` compares the full lists.
+
+**Where pages end depends on where the writer's input batches end.** `GenericColumnWriter::
+write_batch_internal` (`column/writer/mod.rs:564-690`) cuts each `write` call into mini-batches
+counted from the call's start, `write_batch_size` values each (1024 by default), or
+`data_page_row_count_limit` (20,000) when the call's levels are compact, e.g. a nullable column
+with no null in the call (`:622`); it checks the page's size and row count after each
+mini-batch (`should_add_data_page`, `:1143`). The same values written in other batches can
+therefore make other pages, and `write_batch_size` alone can't prevent it. For byte arrays,
+`ByteBudgetChunker` (`column/writer/byte_budget_chunker.rs`) splits a mini-batch that could
+overflow the page, so a page holds at most about two values past its size limit. Re-check: read
+those lines.
+
+**Column writers take their properties from a file writer.** `ArrowRowGroupWriterFactory::
+try_new` copies the properties of the `SerializedFileWriter` it is given
+(`arrow/arrow_writer/mod.rs:1488-1515`, `Arc::clone(file_writer.properties())` at `:1504`), and
+the column writers it creates use them. The finished chunks can be appended to another writer
+(`ArrowColumnChunk::append_to_row_group`, `:972`). So per-row-group settings come from a factory
+built over a writer into `io::sink()` with those settings. Before appending, a chunk's
+`ColumnCloseResult` can be changed (`ArrowColumnChunk::close_mut`, `:966`): the tool sets the
+source's bloom filter there, and clears a column or offset index the source chunk didn't have.
+The file writer writes a bloom filter it is given after the row group, as for a copied chunk.
+
+**The Arrow writer can't write `INT96`.** Its `INT96` branch is `unreachable!`
+(`arrow/arrow_writer/mod.rs:1771`); the reader turns `INT96` into a timestamp. Pass 1 refuses
+such inputs up front.
+
+**`SerializedFileWriter::into_inner` writes the footer.** It calls `write_metadata` (`file/writer.rs:477-482`),
+so after `finish` (`:315-320`, which writes the footer and flushes) it fails with "already
+finished". The tool calls `finish` and fsyncs its own handle on the file.
+
+**zstd's memory.** Each column writer has its own codec, and the zstd codec keeps one bulk
+compressor, created at the first page and reused (`compression.rs:525-590`). A context sized for
+a source over 256 KiB at level L holds the window plus hash and chain tables, about
+`2^windowLog + 4·2^hashLog + 4·2^chainLog`, with the parameters in zstd's
+`lib/compress/clevels.h` (`zstd-sys-2.2.0+zstd.1.6.0`): level 15 is windowLog 22, chainLog 23,
+hashLog 23, so 4 + 32 + 32 MiB; level 22 is 27/27/25, so 128 + 512 + 128 MiB. Smaller sources
+get smaller parameters. Re-check: read the table.
+
 ## Key-value entries reach Arrow schemas
 
 The Arrow reader turns every key-value entry but `ARROW:schema` into Arrow schema metadata, so

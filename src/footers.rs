@@ -11,6 +11,11 @@
 //! column, with no nulls or NaNs, and the row groups must be in order on the first sort column
 //! within and across inputs (ties allowed). Empty row groups and empty files are skipped by
 //! these checks.
+//!
+//! **Page bounds.** Each chunk's largest page is bounded by its `total_uncompressed_size`.
+//! Given a memory budget, [`read_inputs_bounding_pages`] reads the page headers of every chunk
+//! whose bound, times three, exceeds the budget ([`crate::pages`]), while its input is open,
+//! and bounds it by its largest page instead (`docs/spec.md`, "Memory and threads").
 
 mod encryption;
 
@@ -21,14 +26,15 @@ use std::path::{Path, PathBuf};
 
 use parquet::basic::{ColumnOrder, CompressionCodec};
 use parquet::file::metadata::{
-    KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
-    SortingColumn,
+    ColumnChunkMetaData, KeyValue, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader,
+    RowGroupMetaData, SortingColumn,
 };
 use parquet::file::properties::WriterVersion;
 use parquet::schema::types::{SchemaDescPtr, SchemaDescriptor};
 
 use crate::assemble::SOURCE_CREATED_BY_KEY;
 use crate::error::{Error, Result};
+use crate::normalize::settings::ChunkSettings;
 use crate::options::SortRequest;
 use crate::sort::{Bounds, OrderInForce, OrderSource, SortColumn, StatsProblem};
 
@@ -98,6 +104,43 @@ impl RowGroupSummary {
     pub fn is_empty(&self) -> bool {
         self.rows == 0
     }
+
+    /// An estimate of its size decoded into Arrow arrays: the sum of its chunks'
+    /// [`decoded_bytes`].
+    pub fn decoded_bytes(&self) -> u64 {
+        self.chunks
+            .iter()
+            .fold(0u64, |sum, c| sum.saturating_add(c.decoded_bytes))
+    }
+}
+
+/// An estimate of `column`'s size decoded into Arrow arrays: its values times their width (16
+/// bytes for a byte array's offset or view, the type's width otherwise), plus the bytes of its
+/// byte-array values where size statistics give them, and at least its
+/// `total_uncompressed_size`. A dictionary-encoded byte-array chunk without size statistics is
+/// underestimated: its values are materialized when decoded.
+pub fn decoded_bytes(column: &ColumnChunkMetaData) -> u64 {
+    use parquet::basic::Type;
+    let values = u64::try_from(column.num_values()).unwrap_or(0);
+    let width: u64 = match column.column_type() {
+        Type::BOOLEAN => 1,
+        Type::INT32 | Type::FLOAT => 4,
+        Type::INT64 | Type::DOUBLE => 8,
+        Type::INT96 => 12,
+        Type::FIXED_LEN_BYTE_ARRAY => {
+            u64::try_from(column.column_descr().type_length()).unwrap_or(0)
+        }
+        Type::BYTE_ARRAY => 16,
+    };
+    let unencoded = column
+        .unencoded_byte_array_data_bytes()
+        .and_then(|b| u64::try_from(b).ok())
+        .unwrap_or(0);
+    let uncompressed = u64::try_from(column.uncompressed_size()).unwrap_or(0);
+    values
+        .saturating_mul(width)
+        .saturating_add(unencoded)
+        .max(uncompressed)
 }
 
 /// One column chunk, summarised.
@@ -113,6 +156,15 @@ pub struct ChunkSummary {
     pub data_pages: Option<usize>,
     /// The largest data page's compressed size with its header, from the offset index.
     pub largest_page_bytes: Option<u64>,
+    /// An upper bound on its largest page's uncompressed size: `total_uncompressed_size`, or,
+    /// when its page headers were read, the largest `uncompressed_page_size` among them.
+    pub max_page: u64,
+    /// Whether `max_page` comes from the chunk's page headers.
+    pub max_page_from_headers: bool,
+    /// An estimate of its size decoded into Arrow arrays ([`decoded_bytes`]).
+    pub decoded_bytes: u64,
+    /// How it was written, as far as its metadata shows.
+    pub settings: ChunkSettings,
 }
 
 /// What every input shares, and outputs carry (`docs/spec.md`, "Metadata").
@@ -198,12 +250,32 @@ impl Inputs {
     }
 }
 
-/// Reads and checks every input's footer, in the order given, one file at a time.
+/// Reads and checks every input's footer, in the order given, one file at a time. Each chunk's
+/// page bound is its `total_uncompressed_size`.
 pub fn read_inputs(paths: &[PathBuf], request: &SortRequest) -> Result<Inputs> {
+    read_inputs_with(paths, request, None)
+}
+
+/// [`read_inputs`], and the page headers of every chunk whose `total_uncompressed_size` times
+/// three exceeds `budget`, to bound its pages by the largest instead (`docs/spec.md`, "Memory
+/// and threads").
+pub fn read_inputs_bounding_pages(
+    paths: &[PathBuf],
+    request: &SortRequest,
+    budget: u64,
+) -> Result<Inputs> {
+    read_inputs_with(paths, request, Some(budget))
+}
+
+fn read_inputs_with(
+    paths: &[PathBuf],
+    request: &SortRequest,
+    budget: Option<u64>,
+) -> Result<Inputs> {
     let mut collector = Collector::new(request);
     for (index, path) in paths.iter().enumerate() {
         let footer = read_footer(index, path)?;
-        collector.add(index, path, footer)?;
+        collector.add(index, path, footer, budget)?;
     }
     collector.finish()
 }
@@ -213,8 +285,9 @@ fn label(index: usize, path: &Path) -> String {
     format!("input {index} ({})", path.display())
 }
 
-/// A footer as read, before it is summarised.
+/// A footer as read, before it is summarised, with its file still open.
 struct Footer {
+    file: File,
     metadata: ParquetMetaData,
     file_bytes: u64,
     footer_bytes: u64,
@@ -300,6 +373,7 @@ fn read_footer(index: usize, path: &Path) -> Result<Footer> {
         .finish()
         .map_err(|e| refuse(format!("has a footer that can't be read: {e}")))?;
     Ok(Footer {
+        file,
         metadata,
         file_bytes: len,
         footer_bytes: metadata_len + 8,
@@ -371,7 +445,13 @@ impl<'a> Collector<'a> {
         }
     }
 
-    fn add(&mut self, index: usize, path: &Path, footer: Footer) -> Result<()> {
+    fn add(
+        &mut self,
+        index: usize,
+        path: &Path,
+        footer: Footer,
+        budget: Option<u64>,
+    ) -> Result<()> {
         let name = label(index, path);
         if let Some(&earlier) = self.seen.get(&footer.file_id) {
             return Err(Error::Refused(format!(
@@ -424,13 +504,29 @@ impl<'a> Collector<'a> {
                 let compressed = refuse_negative("compressed size", col.compressed_size())?;
                 compressed_bytes = compressed_bytes.saturating_add(compressed);
                 let offsets = page_index.and_then(|p| p.offset_index(r, c));
+                let column_index = page_index.and_then(|p| p.column_index(r, c)).is_some();
+                let uncompressed = refuse_negative("uncompressed size", col.uncompressed_size())?;
+                let mut max_page = uncompressed;
+                let mut max_page_from_headers = false;
+                if budget.is_some_and(|b| u128::from(uncompressed) * 3 > u128::from(b)) {
+                    let walk = crate::pages::largest_page(&footer.file, col).map_err(|why| {
+                        Error::Refused(format!(
+                            "{}, column `{}`: {why}",
+                            rg_name(),
+                            col.column_path().string()
+                        ))
+                    })?;
+                    max_page = walk.largest;
+                    max_page_from_headers = true;
+                }
                 chunks.push(ChunkSummary {
                     codec: col.compression_codec(),
                     compressed_bytes: compressed,
-                    uncompressed_bytes: refuse_negative(
-                        "uncompressed size",
-                        col.uncompressed_size(),
-                    )?,
+                    uncompressed_bytes: uncompressed,
+                    max_page,
+                    max_page_from_headers,
+                    decoded_bytes: decoded_bytes(col),
+                    settings: ChunkSettings::infer(col, column_index, offsets.is_some()),
                     data_pages: offsets.map(|o| o.page_locations().len()),
                     largest_page_bytes: offsets.map(|o| {
                         o.page_locations()

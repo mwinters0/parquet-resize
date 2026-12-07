@@ -8,6 +8,11 @@ repository = "https://github.com/mwinters0/parquet-resize"
 publish = false
 
 [dependencies]
+# The same arrow version as `parquet`'s: pass 1 decodes into Arrow arrays, hashes them and
+# encodes them again.
+arrow-array = { version = "60.2.0", default-features = false }
+arrow-buffer = { version = "60.2.0", default-features = false }
+arrow-schema = { version = "60.2.0", default-features = false }
 bytes = "1.12.2"
 clap = { version = "4.6.10", features = ["derive"] }
 mimalloc = "0.1.52"
@@ -22,10 +27,7 @@ thiserror = "2.0.21"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [dev-dependencies]
-# The same arrow version as `parquet`'s, to build test fixtures with its Arrow writer.
-arrow-array = { version = "60.2.0", default-features = false }
-arrow-buffer = { version = "60.2.0", default-features = false }
-arrow-schema = { version = "60.2.0", default-features = false }
+# The same arrow version as `parquet`'s, to compare test outputs.
 arrow-select = { version = "60.2.0", default-features = false }
 proptest = "1.12.0"
 tempfile = "3.27.0"

@@ -69,8 +69,10 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
 
 - `INPUT…` are taken in the order given. The tool never reorders them, and never sorts them by
   name.
-- `plan` reads footers only, and prints the manifest that `write` would produce without writing
-  anything but the manifest. Sizes it can't know yet are marked as estimated (see "Manifest").
+- `plan` reads footers and page indexes (and the page headers of chunks too large to bound
+  otherwise, see "Memory and threads"), and prints the manifest that `write` would produce
+  without writing anything but the manifest. Sizes it can't know yet are marked as estimated
+  (see "Manifest").
 - `write` writes every output, verifies it, and then renames all of them into place.
 - `--name` is a format string with exactly one integer field for the 1-based output index,
   `{}` or `{:0N}` (zero-padded to width N), e.g. `datanommer-messages-2022-07-data{:04}.parquet`.
@@ -78,8 +80,10 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
   data order. Kept and rewritten outputs alike take their index. `plan` takes `--name` too, to
   name the outputs in its manifest.
 - The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
-  output once it is written and verified, giving its name, how it was made, row groups, bytes
-  and seconds (`wrote part01.parquet (rewritten): 35 row group(s), 157286400 bytes, 2.31s`).
+  decode run once pass 1 has staged it (`staged run 2/9 (input 4): 12 row group(s) re-encoded,
+  73400320 bytes, 8 thread(s), 41.07s`), and one line per output once it is written and
+  verified, giving its name, how it was made, row groups, bytes and seconds (`wrote
+  part01.parquet (rewritten): 35 row group(s), 157286400 bytes, 2.31s`).
   `plan` prints a summary line and the warnings there instead. `write` prints the manifest
   after the outputs are renamed into place.
 
@@ -103,8 +107,8 @@ memory pays for.
 | `--no-sort-order` | keeps no sort order, whatever the inputs declare | off |
 | `--bloom-fpp P` / `--bloom-ndv N` | override how recomputed bloom filters are sized | sized from the source filters |
 | `--memory-limit B` | overrides the discovered memory limit | discovered |
-| `--threads N` | overrides the discovered CPU quota | discovered |
-| `--staging-dir DIR` | where re-encoded row groups are staged | `--out-dir` |
+| `--threads N` | overrides the discovered CPU quota: the most threads that encode columns | discovered |
+| `--staging-dir DIR` | where re-encoded row groups are staged, and the writer spills pages | `--out-dir` |
 
 A Parquet file records its codec (`ZSTD`) but not the level (`findings.md`). So
 `--compression zstd(15)` with `--recompress always` re-encodes every chunk, and no input
@@ -114,7 +118,11 @@ keep files and copy chunks. The datanommer pipeline passes `--file-target 150MiB
 zstd(15)`, and adds `--recompress mismatch` on a re-run.
 
 A codec with levels needs its level, since a file does not record it. `lzo` can't be written,
-and Parquet's deprecated Hadoop-framed `lz4` is refused in favour of `lz4_raw`.
+and Parquet's deprecated Hadoop-framed `lz4` is refused in favour of `lz4_raw`. For the same
+reason, a row group re-encoded without `--compression` (only resizing does that) keeps its
+chunks' codec only where the codec has no level: a chunk in zstd, gzip or brotli (or lzo or
+Hadoop lz4) to be re-encoded with no `--compression` is a usage error, raised at planning, that
+asks for `--compression`.
 
 The ranges must satisfy `0 < min <= target <= max`, or it is a usage error. `--recompress`
 needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
@@ -125,10 +133,10 @@ needs `--compression`, `--row-group-min`/`-max` need `--row-group-target`, and
 | Code | Meaning |
 |---|---|
 | 0 | every output written, verified and renamed into place (or no output, because every input was empty) |
-| 1 | a stage this build does not implement yet: re-encoding (pass 1), refused before anything is written |
-| 2 | usage error, including an output's final or temp name already existing in `--out-dir` |
-| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet, column orders the writer can't reproduce (`write` only, see "Metadata"), an input that changed since its footer was read |
-| 4 | verification failed |
+| 1 | a stage this build does not implement yet: row-group resizing (a resize run in pass 1), refused before anything is written |
+| 2 | usage error, including an output's final or temp name already existing in `--out-dir`, and a re-encode whose codec level is unknown (see "Options") |
+| 3 | inputs refused: order, schema, metadata disagreement, nulls or missing statistics in a sort column, a page too large for the memory budget, encryption, the same file given twice, a file that isn't readable Parquet or can't be decoded, column orders the writer can't reproduce (`write` only, see "Metadata"), a schema pass 1 can't re-encode (an `INT96` column; `write` only, see "Re-encoding"), an input that changed since its footer was read |
+| 4 | verification failed, including re-encoded values that don't hash as the input's |
 | 5 | I/O error, or out of space |
 | 130 / 143 | interrupted (SIGINT / SIGTERM) |
 
@@ -214,8 +222,10 @@ The tool never sorts, but it keeps a declared sort order true.
 
 ## Planning
 
-Planning reads footers only, and is **deterministic**: the same inputs and options give the
-same plan and byte-identical outputs. Callers compare file sizes across reruns. Every
+Planning reads footers (and page headers only to bound pages, see "Memory and threads"), and is
+**deterministic**: the same inputs and options give the same plan and byte-identical outputs,
+whatever the thread count, and whatever the memory limit as long as its budget holds a full
+decode batch (see "Memory and threads"). Callers compare file sizes across reruns. Every
 comparison is in exact integers.
 
 1. **Kept files.** An input is kept, unchanged, if all of these hold:
@@ -320,10 +330,48 @@ Re-encoded bytes are written twice and read once more. That is accepted, because
 compressing are expected to cost far more. Each staging file is deleted as soon as pass 2 has
 copied its last row group.
 
-**Settings mirror the inputs.** Each column's writer settings are inferred from its input
-metadata: dictionary or not, encodings such as `DELTA_BYTE_ARRAY`, statistics level, page
-index, writer version. Copied and re-encoded row groups then look alike. Tuning beyond the
-inputs (other encodings, page sizes) is later work, to be driven by measurements.
+**Pass 1** executes the plan's decode runs in data order. For each:
+- it opens the run's input (one input at a time; a codec-change run lies within one input),
+  checks it is the size, row-group count and row counts planned (or refuses, exit 3), and reads
+  the run's row groups in order with the Arrow reader, in batches sized in bytes (see "Memory
+  and threads"). Rows are never reordered;
+- it encodes them into one staging file for the run in `--staging-dir`,
+  `.parquet-resize-<pid>-run<NNNNN>.staging.parquet`, created exclusively and tracked like a
+  temp file. A codec change
+  begins a staged row group at each source row group, so a staged row group holds exactly its
+  source's rows. That cut, and the settings below, are all that is specific to a codec change:
+  resizing feeds the same decoder, encoder, value hash and staging file, and cuts elsewhere;
+- once the file's footer is written, it is fsynced, decoded again, and its value hash compared
+  with the input's (see "Verifying"). Its row groups' exact sizes, rows and first-sort-column
+  bounds are the units `write` plans again with.
+
+Before pass 1 writes anything, `write` refuses (exit 3) inputs it can't re-encode: an `INT96`
+column, which arrow-rs reads as a timestamp and can't write back, or an Arrow type the value
+hash doesn't cover (unions and run-end encoded arrays, which the Parquet reader doesn't
+produce).
+
+**Settings mirror the inputs.** A staged row group is written with its source row group's
+settings, column by column, read from the source chunk's metadata:
+- **dictionary** or not: on if the chunk has a dictionary page or dictionary-encoded data pages.
+  The writer falls back from a full dictionary by itself, as the source's writer did;
+- **data page encoding** (e.g. `DELTA_BYTE_ARRAY`, `DELTA_BINARY_PACKED`, `BYTE_STREAM_SPLIT`):
+  the one non-dictionary encoding the data pages use, from the chunk's page encoding statistics
+  or, without them, from its encodings less the levels' (`RLE`, `BIT_PACKED`) and, with a
+  dictionary, the dictionary page's `PLAIN`. With none, several, or one the writer can't write
+  for the column's type, the writer's default for the writer version applies;
+- **statistics level**: page-level with a column index, chunk-level with chunk statistics only,
+  none otherwise;
+- **offset index**: kept exactly where the source chunk had one (the writer builds one, and a
+  chunk whose source had none drops it);
+- **writer version** (data page v1 or v2, and v2's default fallback encodings): the source
+  file's;
+- **codec**: `--compression`'s, or without it the chunk's own (see "Options");
+- **`sorting_columns`**: the order in force, on every row group, staging and output alike.
+
+Everything else is arrow-rs's default: page size (1 MiB), dictionary page size (1 MiB), page row
+count (20,000), statistics truncation (64 bytes), write batch size. Copied and re-encoded row
+groups then look alike. Tuning beyond the inputs (other encodings, page sizes) is later work,
+to be driven by measurements.
 
 ## Metadata
 
@@ -332,11 +380,16 @@ did.
 
 - **Per chunk** (statistics, page index, bloom filter, size statistics), each output chunk
   carries its source's features:
-  - A byte-copied chunk takes them verbatim. `append_column` shifts the offsets. Its bloom
-    filter is parsed from the source and written again after its row group: the same header
-    fields and bitset, at a new offset.
+  - A byte-copied chunk takes them verbatim, its page encoding statistics included (read in
+    full, not as arrow-rs's default mask, which `append_column` would drop; `findings.md`).
+    `append_column` shifts the offsets. Its bloom filter is parsed from the source and written
+    again after its row group: the same header fields and bitset, at a new offset.
   - A chunk re-encoded one to one (a codec change) has the same values. Its bloom filter is
-    copied as is, and the writer rebuilds its statistics and page index.
+    copied as is: the writer builds none, and pass 1 reads the source chunk's filter and sets it
+    on the chunk's `ColumnCloseResult` (`ArrowColumnChunk::close_mut`) before appending it to
+    the staging row group, so it is written after that row group like a copied one's; pass 2
+    then copies it from staging. The writer rebuilds its statistics, page encoding statistics
+    and page index, at the source's levels (see "Settings mirror the inputs").
   - A resized chunk gets a feature only if **all** of its source chunks had it, and it is
     computed fresh. A bloom filter is built from the values as they are written. It is sized
     from the sum of the source filters' bytes, or for a split in proportion to rows, capped at
@@ -398,26 +451,69 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   it, and the output's footer as it grows.
 - **Decoding** reads one page whole, and nothing avoids that. A page costs about 2–3 × its
   uncompressed size: the compressed bytes, the decompressed bytes, and the Arrow array
-  (`findings.md`). Before writing anything, the tool refuses the run if the largest page to be
-  decoded, × 3, exceeds the budget. The largest page comes from the page index, or from the
-  column's uncompressed size when a column has one page. Decode batches are sized in bytes,
-  with rows per batch derived from each row group's uncompressed size per row.
+  (`findings.md`). Before writing anything, `write` refuses the run (exit 3) if any page to be
+  decoded, × 3, exceeds the budget, naming the input, row group, column and size.
+  - **The page bound.** A footer bounds a chunk's pages only by the chunk's
+    `total_uncompressed_size` (exact, give or take headers and a dictionary page, for a chunk
+    of one page), and the offset index records only compressed page sizes; for data that
+    compresses 1000×, those bound nothing (`findings.md`). So each chunk's bound is its
+    `total_uncompressed_size`, unless that × 3 exceeds the budget: then its page headers are
+    read, in file order, while its input is open for its footer (each header is a few bytes at
+    a page's start, and the walk skips each page's compressed bytes to the next header; no data
+    page is read), and its bound is the largest `uncompressed_page_size` among them, dictionary
+    page included. That is sound, costs nothing for ordinary chunks, and reads headers only for
+    the few chunks that could fail the check, moving forward through each one (on an HDD, a
+    short seek per page). `plan` does the same, with the budget it reports, and the manifest's
+    `max_page_uncompressed` is that bound.
+- **Decode batches** are sized in bytes: a row group's rows per batch are the batch target `S`
+  (below) over its decoded bytes per row, at least one row and at most the row group. A chunk's
+  decoded bytes are estimated as its values × their Arrow width (16 for a byte array's offset
+  or view) plus its byte-array values' bytes where size statistics give them, and at least its
+  `total_uncompressed_size`. Where pages end depends on where the writer's input batches end
+  (`findings.md`), so `S` is a constant, 64 MiB, cut down only when the budget can't hold it:
+  outputs are then the same whatever the memory limit, as long as its budget holds full batches.
 - **Encoding** uses a spilling `PageStore` in `--staging-dir`, so the writer doesn't hold a row
-  group's pages in memory (`findings.md`).
+  group's pages in memory (`findings.md`). Each column chunk's store keeps up to 256 KiB of
+  finished pages and appends the rest to its own file, unnamed (`O_TMPFILE`, or a name removed
+  at once where the filesystem lacks it), created on the first spill, so nothing is left
+  behind however the run ends; the pages are read back one at a time when the row group is
+  written to staging. arrow-rs cuts a byte-array page once it reaches the page size, splitting
+  its input to do so, so a page holds at most about two large values (`findings.md`).
 - **Threads.** Within a re-encoded row group, columns are encoded in parallel (the public
-  `ArrowColumnWriter` API). The count is the CPU quota, lowered if the budget can't cover that
-  many encoders. Decoding, all I/O, and pass 2 run on one thread. Row groups and files are
-  therefore written in order, and the disk sees sequential I/O. Overlapping the decode of one
-  row group with the encode of the previous one is left to measurement.
+  `ArrowColumnWriter` API): each batch's leaf columns, and its top-level columns for the value
+  hash, are tasks that up to T scoped threads take in turn; closing a row group's column
+  writers is parallel too. Each column's writer sees its values in the same order whatever T,
+  so the bytes written don't depend on it. Decoding, all I/O, and pass 2 run on one thread. Row
+  groups and files are therefore written in order, and the disk sees sequential I/O.
+  Overlapping the decode of one row group with the encode of the previous one is left to
+  measurement. For each decode run, with `P` its largest page bound and `n` the leaf columns:
+  - decoding holds `3P`, and the encoder of that page's column may hold its value again,
+    encoded and compressed: `2P` more;
+  - each leaf column's writer holds, for its row group, a page being filled, a dictionary, its
+    spill buffer and its codec's state: `H = 1 MiB + 1 MiB + 256 KiB + codec`. A zstd
+    context grows to the window plus hash and chain tables for its level's parameters for
+    inputs over 256 KiB, `2^windowLog + 4·2^hashLog + 4·2^chainLog` (68 MiB at level 15),
+    and keeps that for the writer's life; brotli is taken as 64 MiB, the others as 1 MiB;
+  - what is left, `R = budget − 5P − n·H`, goes first to the batch, `S = min(64 MiB, R / 4)`,
+    which counts twice (the Arrow arrays, and the levels computed from them);
+  - and the rest to threads, each holding a page assembled and its compressed copy:
+    `T = clamp((R − 2S) / 2 MiB, 1, --threads or the CPU quota)`.
+
+  The codec states usually dominate (`n·H` is about 420 MiB for six columns at zstd(15)), and
+  they don't depend on T; the threads themselves cost little.
 - **Footers** are small: 1.7 MB for a month of 879 row groups (`findings.md`). Planning keeps
-  only what it needs per row group (sizes and sort-column statistics). Each input's full footer
-  and page index is read again when that input is copied. Keep at most one input open at a
+  only what it needs per row group (sizes, sort-column statistics, and per chunk its codec,
+  page bound and writer settings). Each input's full footer and page index is read again when
+  that input is decoded or copied. Keep at most one input open at a
   time; months have up to ~115 inputs.
 - **Free space.** At the start, the tool estimates the space it needs and refuses (exit 5) if
   `--out-dir` or `--staging-dir` falls short: in `--out-dir`, the rewritten outputs' estimated
   sizes (see "Planning", step 5) plus the kept files on another filesystem, which are copied;
-  in `--staging-dir`, what is staged. Free space is `statvfs`'s blocks available to an
-  unprivileged process. Needs of two directories on one filesystem add up.
+  in `--staging-dir`, what is staged, estimated as the re-encoded row groups' compressed sizes
+  (their uncompressed sizes for an uncompressed output), plus the largest of them again for the
+  spill files. Free space is `statvfs`'s blocks available to an unprivileged process. Needs of
+  two directories on one filesystem add up. After pass 1, `--out-dir` is checked again against
+  the plan over exact sizes, and so are the output names, whose count may have changed.
 
 ## Writing
 
@@ -430,11 +526,13 @@ filter. It is the starting point, but it writes with default `WriterProperties`,
 metadata above, and it drops a bloom filter it can't read, where this tool refuses the input.
 
 - **Sources.** A unit is copied from a row group of an input, or of a staging file once pass 1
-  has written one. Outputs are written in order, and their units in order, so inputs are read
-  in order. At most one source is open at a time, with its footer and page index, read again
-  when the copy reaches it: with `PageIndexPolicy::Required` when its planning summary showed
-  an offset index on every chunk, so a page index gone missing fails the read, and `Optional`
-  otherwise. A source whose size, row-group count or row counts differ from what was planned
+  has written one. A staging file is removed as soon as the output holding its last row group
+  is written and verified. Outputs are written in order, and their units in order, so inputs
+  are read in order. At most one source is open at a time, with its footer (page encoding
+  statistics in full) and page index, read again when the copy reaches it: with
+  `PageIndexPolicy::Required` when its planning summary (or, for a staging file, what pass 1
+  wrote) showed an offset index on every chunk, so a page index gone missing fails the read, and
+  `Optional` otherwise. A source whose size, row-group count or row counts differ from what was planned
   has changed since, and refuses the run (exit 3).
 - **Hashing.** The reader handed to `append_column` hashes (xxh3, 64-bit) exactly the bytes it
   returns, so each chunk is hashed as it is copied, and read once.
@@ -456,7 +554,8 @@ metadata above, and it drops a bloom filter it can't read, where this tool refus
   verified, none has a final name. If a rename or the directory fsync fails, the renames
   already done are undone (renamed back, or removed if that fails too).
 - On an error or a signal, the tool stops at the next chunk boundary (a long copy within one
-  buffer), removes every temp and staging file, and exits with the codes above. SIGINT and
+  buffer; in pass 1, at the next batch, or within an encoder at its next page), removes every
+  temp and staging file, and exits with the codes above. SIGINT and
   SIGTERM set a flag the run checks; a second signal while the first is handled exits at once
   with the same code, without cleaning up.
 
@@ -470,9 +569,31 @@ anything is renamed.
   gives. Every hash must match its source. This catches offset bugs, the most likely way for
   this tool to corrupt data.
 - **Re-encoded data.** Pass 1 computes an order-sensitive hash of the decoded values (Arrow
-  arrays: values and nulls, not bytes) of each input run as it decodes it. It then decodes the
-  staging file and hashes it the same way. The two must match. Pass 2's copies from staging are
-  then covered by chunk hashes.
+  arrays: values and nulls, not bytes) of each decode run as it decodes the input. Once the
+  staging file is written, it decodes it again, in batches of its own, and hashes it the same
+  way. The two must match, with the same row count, or the run fails (exit 4). Pass 2's copies
+  from staging are then covered by chunk hashes. The hash's canonical form:
+  - each top-level column is a tree of nodes following its type: a list, large list, list view
+    or map has one child (a map's is its entries struct), a fixed-size list one, a struct one
+    per field, and a dictionary is replaced by its value type (the values its keys reference
+    are hashed, never the keys);
+  - each node has three byte streams, each hashed (xxh3) as it grows: **validity**, one byte
+    per row the node is given (1 valid, 0 null); **sizes**, for each valid value of a
+    variable-size type, its length as a little-endian `u64` (bytes for strings and binaries of
+    any offset width or view layout, elements for lists); **data**, for each valid value of a
+    leaf type, its bytes: fixed-width values in their little-endian Arrow layout (floats bit
+    for bit), booleans one byte (0 or 1), strings and binaries their bytes, fixed-size
+    binaries their bytes;
+  - a top-level node is given every row; a struct's fields the rows where it is valid; a list's
+    child the elements of its valid lists, in order. Nothing under a null is hashed;
+  - a column's digest is xxh3 over its nodes in pre-order, each node's three streams as (hash,
+    length) pairs; the run's is xxh3 over its row count and its columns' digests in schema
+    order.
+
+  Each stream is a concatenation in row order, so the hash doesn't depend on where batches
+  begin or end, or on a string's layout (`Utf8` and `Utf8View` hash alike); and the streams
+  together determine every value and null, so a changed value, a moved null or a swapped pair of
+  distinct rows changes it.
 - **Kept files.** A hard link or reflink is the same bytes: a hard link is checked to be the
   input's inode, a reflink to have its size. A byte-copy fallback is hashed like any copy, and
   re-hashed in full.
@@ -485,7 +606,7 @@ anything is renamed.
     source chunks' `total_uncompressed_size` (see "Metadata"), and it declares the
     `sorting_columns` planned;
   - each copied chunk's codec, encodings, sizes, value count, statistics, page encoding
-    statistics and size statistics equal its source's; its dictionary and data page offsets
+    statistics and size statistics equal its source's (an input's chunk, or a staging file's); its dictionary and data page offsets
     are its source's shifted by where it now starts; it has a bloom filter exactly when its
     source had one;
   - its column index equals its source's, or both are absent; its offset index is its source's
@@ -549,15 +670,17 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   `max_row_group_uncompressed`, `sort_min`/`sort_max` (as the bounds of their source row
   groups), and, where resizing splits a run across outputs, its `rows` and `sources`. `write`
   reports exact figures.
-- `max_page_uncompressed` is the largest uncompressed page that writing the output reads, as
-  well as footers bound it: the largest chunk's `total_uncompressed_size` among its copied row
-  groups and the source row groups its re-encoded ones are decoded from. That is exact, give or
-  take headers and a dictionary page, for a chunk of one page, and an upper bound otherwise:
-  the offset index records only compressed page sizes.
+- `max_page_uncompressed` is the largest page bound (see "Memory and threads") among the
+  chunks of its copied row groups and of the source row groups its re-encoded ones are decoded
+  from: a chunk's `total_uncompressed_size`, or, where that × 3 exceeds the budget, its largest
+  page from its page headers. A chunk's size is exact, give or take headers and a dictionary
+  page, for a chunk of one page, and an upper bound otherwise: the offset index records only
+  compressed page sizes.
 - `sources` lists, in order, the row groups of each input an output holds, with `mode`
   `copied`, `reencoded`, or `kept` (the whole file, as is). A source row group that resizing
   splits across outputs is listed in each. `staging` names the staging file of re-encoded row
-  groups once `write` has staged them, and is absent otherwise.
+  groups once `write` has staged them (it is removed by the time the manifest is printed), and
+  is absent otherwise.
 - `sort_min`/`sort_max` cover the first sort column, from row-group statistics, and are present
   only with an order in force. Values render by their logical type: integers as integers,
   timestamps as ISO-8601 at their unit's precision (with no zone unless `isAdjustedToUTC`,

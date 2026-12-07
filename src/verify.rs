@@ -22,7 +22,7 @@ use parquet::file::metadata::{
 };
 use parquet::schema::types::SchemaDescriptor;
 
-use crate::assemble::{CopiedChunk, OutputMetadata, WrittenOutput};
+use crate::assemble::{CopiedChunk, OutputMetadata, WrittenOutput, full_metadata};
 use crate::error::{Error, Result};
 use crate::files::Placement;
 use crate::hash::{COPY_BUFFER, hash_range};
@@ -55,6 +55,7 @@ pub fn verify_rewritten(
     }
     let md = ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
+        .with_metadata_options(Some(full_metadata()))
         .parse_and_finish(&file)
         .map_err(|e| fail(format!("its footer or page index can't be read: {e}")))?;
     check_file_level(&md, written, expected, schema).map_err(fail)?;

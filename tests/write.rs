@@ -22,17 +22,19 @@ use parquet::file::metadata::{
     PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, ParquetMetaDataWriter,
 };
 use parquet::file::properties::{DEFAULT_CREATED_BY, WriterVersion};
-use parquet_resize::assemble::{OutputMetadata, Reader, SOURCE_CREATED_BY_KEY, Sources, assemble};
+use parquet_resize::assemble::{
+    OutputMetadata, Reader, SOURCE_CREATED_BY_KEY, Sources, assemble, full_metadata,
+};
 use parquet_resize::cli::Cli;
 use parquet_resize::error::{Error, Signal};
-use parquet_resize::footers::read_inputs;
+use parquet_resize::footers::{read_inputs, read_inputs_bounding_pages};
 use parquet_resize::limits::Limits;
 use parquet_resize::manifest::{How, Manifest};
 use parquet_resize::options::Mode;
 use parquet_resize::plan::{OutputKind, Plan};
 use parquet_resize::signals::Stop;
 use parquet_resize::verify::verify_rewritten;
-use parquet_resize::write::{Progress, write};
+use parquet_resize::write::{Event, Progress, write};
 use parquet_resize::{Options, Result};
 
 const NAME: &str = "out{:02}.parquet";
@@ -58,14 +60,29 @@ fn options(out: &Path, args: &[&str], inputs: &[PathBuf]) -> Options {
     Cli::try_parse_from(argv).unwrap().into_options().unwrap()
 }
 
+/// Runs `write` as the command line would, with an 8 GiB memory limit and one thread unless
+/// the options say otherwise, calling `progress` for each output written.
 fn run(options: &Options, stop: &Stop, progress: &mut dyn FnMut(&Progress)) -> Result<Manifest> {
-    let inputs = read_inputs(&options.inputs, &options.sort)?;
+    run_events(options, stop, &mut |e| {
+        if let Event::Wrote(p) = e {
+            progress(p)
+        }
+    })
+}
+
+/// [`run`], calling `events` for each decode run staged and each output written.
+fn run_events(options: &Options, stop: &Stop, events: &mut dyn FnMut(&Event)) -> Result<Manifest> {
+    let limits = Limits::discover(
+        Some(options.memory_limit.unwrap_or(8 << 30)),
+        Some(options.threads.map_or(1, |t| t.get())),
+    )
+    .unwrap();
+    let inputs = read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
     let plan = Plan::estimate(&inputs, options);
-    let limits = Limits::discover(Some(8 << 30), Some(1)).unwrap();
     let Mode::Write(w) = &options.mode else {
         unreachable!()
     };
-    write(&inputs, options, w, &plan, &limits, stop, progress)
+    write(&inputs, options, w, &plan, &limits, stop, events)
 }
 
 fn write_ok(out: &Path, args: &[&str], inputs: &[PathBuf]) -> Manifest {
@@ -113,9 +130,11 @@ fn rows(paths: &[PathBuf]) -> RecordBatch {
     concat_batches(&schema.unwrap(), &batches).unwrap()
 }
 
+/// A file's footer and page index, with the page encoding statistics in full.
 fn footer(path: &Path) -> ParquetMetaData {
     ParquetMetaDataReader::new()
         .with_page_index_policy(PageIndexPolicy::Optional)
+        .with_metadata_options(Some(full_metadata()))
         .parse_and_finish(&File::open(path).unwrap())
         .unwrap()
 }
@@ -675,13 +694,17 @@ fn empty_inputs_write_nothing() {
 }
 
 #[test]
-fn a_plan_that_reencodes_is_not_implemented_and_writes_nothing() {
+fn a_plan_that_resizes_is_not_implemented_and_writes_nothing() {
     let fx = Fixture::new();
     let a = fx.write("a.parquet", sorted().row_group(events(&ts(0, 10), 0)));
     let out = fx.path("out");
     std::fs::create_dir(&out).unwrap();
     let err = run(
-        &options(&out, &["--compression", "zstd(3)"], &[a]),
+        &options(
+            &out,
+            &["--row-group-target", "4B", "--row-group-min", "1"],
+            &[a],
+        ),
         &Stop::new(),
         &mut |_| {},
     )
