@@ -267,6 +267,11 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   `/proc/meminfo`, and its CPU quota from the cgroup. Both are ported from pgdt's discovery code
   into this repo, and are tested against fixture directory trees in the same way.
   `--memory-limit` and `--threads` override them. A budget is derived from the memory limit.
+  With no cgroup limit, the limit is half of `MemAvailable`, and the budget is all of it. For a
+  cgroup limit or `--memory-limit`, the budget is the smaller of the limit less 384 MiB and 80%
+  of the limit less 256 MiB (pgdt's reserve and margin), about 6.15 GiB of 8 GiB. That leaves
+  room for what the budget doesn't count (the binary, thread stacks, the allocator's retained
+  memory, footers, the copy buffer) below the point where the cgroup kills.
 - **Copying** (pass 2, kept files) streams through a fixed buffer, and never holds a chunk or a
   page.
 - **Decoding** reads one page whole, and nothing avoids that. A page costs about 2–3 × its

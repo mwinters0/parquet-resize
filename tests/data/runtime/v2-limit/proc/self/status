@@ -1,0 +1,3 @@
+Name:	parquet-resize
+Cpus_allowed:	ffffff
+Cpus_allowed_list:	0-23
