@@ -48,9 +48,6 @@ enum Command {
         /// Directory re-encoded row groups are staged in [default: --out-dir].
         #[arg(long, value_name = "DIR")]
         staging_dir: Option<PathBuf>,
-        /// Write the manifest here instead of to stdout.
-        #[arg(long, value_name = "PATH")]
-        manifest: Option<PathBuf>,
     },
 }
 
@@ -110,6 +107,9 @@ struct CommonArgs {
     /// Threads, overriding the CPU quota discovered from the cgroup.
     #[arg(long, value_name = "N", value_parser = parse_threads)]
     threads: Option<NonZeroUsize>,
+    /// Write the manifest here instead of to stdout.
+    #[arg(long, value_name = "PATH")]
+    manifest: Option<PathBuf>,
     /// The input files, in data order. They are never reordered.
     #[arg(required = true, value_name = "INPUT")]
     inputs: Vec<PathBuf>,
@@ -161,14 +161,12 @@ impl Cli {
                 out_dir,
                 name,
                 staging_dir,
-                manifest,
             } => {
                 let staging_dir = staging_dir.unwrap_or_else(|| out_dir.clone());
                 let write = WriteOptions {
                     out_dir,
                     name,
                     staging_dir,
-                    manifest,
                 };
                 (common, Mode::Write(write))
             }
@@ -236,6 +234,7 @@ impl Cli {
             },
             memory_limit: common.memory_limit,
             threads: common.threads,
+            manifest: common.manifest,
         })
     }
 }
@@ -368,7 +367,7 @@ mod tests {
         };
         assert_eq!(w.out_dir, PathBuf::from("/out"));
         assert_eq!(w.staging_dir, PathBuf::from("/stage"));
-        assert_eq!(w.manifest, Some(PathBuf::from("/m.json")));
+        assert_eq!(o.manifest, Some(PathBuf::from("/m.json")));
         assert_eq!(w.name.render(2), "x0002.parquet");
         assert_eq!(
             o.file_size,
@@ -452,9 +451,11 @@ mod tests {
     }
 
     #[test]
-    fn plan_accepts_a_name() {
-        let o = parse(&["plan", "--name", "p{:02}", "a"]).unwrap();
+    fn plan_accepts_a_name_and_a_manifest_path() {
+        let o = parse(&["plan", "--name", "p{:02}", "--manifest", "m.json", "a"]).unwrap();
         assert_eq!(o.name().unwrap().render(1), "p01");
+        assert_eq!(o.manifest, Some(PathBuf::from("m.json")));
+        assert_eq!(parse(&["plan", "a"]).unwrap().manifest, None);
     }
 
     #[test]

@@ -74,15 +74,37 @@ fn missing_input_exits_5() {
 }
 
 #[test]
-fn plan_reads_footers_then_stops() {
+fn plan_prints_the_manifest_and_exits_0() {
     let fx = Fixture::new();
     let sorted = || events_file().sorting(ascending(&[leaf::TS]));
     let a = fx.write("a.parquet", sorted().row_group(events(&[1, 5], 0)));
     let b = fx.write("b.parquet", sorted().row_group(events(&[10, 20], 2)));
     let out = run(&["plan", a.to_str().unwrap(), b.to_str().unwrap()]);
     let err = stderr(&out);
+    assert_eq!(out.status.code(), Some(0), "{err}");
     assert!(err.contains("read 2 input(s): 4 rows"), "{err}");
     assert!(err.contains("sort order ts"), "{err}");
-    assert!(err.contains("not implemented yet"), "{err}");
+    assert!(err.contains("planned 1 output(s)"), "{err}");
+    let manifest = String::from_utf8(out.stdout).unwrap();
+    assert!(manifest.starts_with("{\n  \"settings\": {"), "{manifest}");
+}
+
+#[test]
+fn write_plans_then_stops() {
+    let fx = Fixture::new();
+    let a = fx.write("a.parquet", events_file().row_group(events(&[1, 5], 0)));
+    let out_dir = fx.path("out");
+    let out = run(&[
+        "write",
+        "--out-dir",
+        out_dir.to_str().unwrap(),
+        "--name",
+        "p{}.parquet",
+        a.to_str().unwrap(),
+    ]);
+    let err = stderr(&out);
+    assert!(err.contains("planned 1 output(s)"), "{err}");
+    assert!(err.contains("writing is not implemented yet"), "{err}");
     assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(out.stdout.is_empty());
 }

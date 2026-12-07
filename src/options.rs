@@ -42,6 +42,8 @@ pub struct Options {
     pub memory_limit: Option<u64>,
     /// `--threads`, overriding the discovered CPU quota.
     pub threads: Option<NonZeroUsize>,
+    /// Where the manifest goes (stdout if `None`).
+    pub manifest: Option<PathBuf>,
 }
 
 impl Options {
@@ -73,8 +75,6 @@ pub struct WriteOptions {
     pub name: NameFormat,
     /// Where re-encoded row groups are staged (`--out-dir` unless given).
     pub staging_dir: PathBuf,
-    /// Where the manifest goes (stdout if `None`).
-    pub manifest: Option<PathBuf>,
 }
 
 /// A size range: `min <= target <= max`, all non-zero.

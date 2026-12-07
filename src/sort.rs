@@ -389,14 +389,30 @@ impl fmt::Display for StatsProblem {
     }
 }
 
-/// A rendered value: the manifest writes integers and booleans as JSON numbers and booleans,
-/// and everything else as a string.
+/// A rendered value: the manifest writes booleans, integers and floats as JSON booleans and
+/// numbers, and everything else as a string.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RenderedValue {
     Bool(bool),
     Integer(i128),
     Float(f64),
     Text(String),
+}
+
+impl serde::Serialize for RenderedValue {
+    /// Booleans and integers as JSON booleans and numbers, floats as JSON numbers (never NaN,
+    /// which statistics checks refuse), and text as a JSON string.
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            RenderedValue::Bool(b) => s.serialize_bool(*b),
+            RenderedValue::Integer(i) => match i64::try_from(*i) {
+                Ok(i) => s.serialize_i64(i),
+                Err(_) => s.serialize_i128(*i),
+            },
+            RenderedValue::Float(x) => s.serialize_f64(*x),
+            RenderedValue::Text(t) => s.serialize_str(t),
+        }
+    }
 }
 
 impl fmt::Display for RenderedValue {

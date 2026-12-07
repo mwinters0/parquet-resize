@@ -63,14 +63,14 @@ The tool does not:
 ## Interface
 
 ```
-parquet-resize plan  [OPTIONS] [--name FORMAT] INPUT…
+parquet-resize plan  [OPTIONS] [--name FORMAT] [--manifest PATH] INPUT…
 parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [--manifest PATH] INPUT…
 ```
 
 - `INPUT…` are taken in the order given. The tool never reorders them, and never sorts them by
   name.
 - `plan` reads footers only, and prints the manifest that `write` would produce without writing
-  anything. Sizes it cannot know before re-encoding are marked as estimated.
+  anything but the manifest. Sizes it can't know yet are marked as estimated (see "Manifest").
 - `write` writes every output, verifies it, and then renames all of them into place.
 - `--name` is a format string with exactly one integer field for the 1-based output index,
   `{}` or `{:0N}` (zero-padded to width N), e.g. `datanommer-messages-2022-07-data{:04}.parquet`.
@@ -78,7 +78,8 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
   data order. Kept and rewritten outputs alike take their index. `plan` takes `--name` too, to
   name the outputs in its manifest.
 - The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
-  output, giving its name, row groups, bytes and seconds.
+  output, giving its name, row groups, bytes and seconds. `plan` prints a summary line and the
+  warnings there instead.
 
 ### Options
 
@@ -206,52 +207,97 @@ The tool never sorts, but it keeps a declared sort order true.
 ## Planning
 
 Planning reads footers only, and is **deterministic**: the same inputs and options give the
-same plan and byte-identical outputs. Callers compare file sizes across reruns.
+same plan and byte-identical outputs. Callers compare file sizes across reruns. Every
+comparison is in exact integers.
 
 1. **Kept files.** An input is kept, unchanged, if all of these hold:
+   - it has rows (an empty input is never an output);
    - its size is within `[--file-min, --file-max]`;
-   - it has the requested codec (see "Options");
-   - with row-group resizing on, all its row groups are within the row-group bounds;
-   - with an order in force, the boundaries before and after it are eligible cuts.
+   - it has the requested codec (see "Options"): every chunk, with `--compression`;
+   - with row-group resizing on, all its non-empty row groups are within the row-group bounds,
+     or over the maximum with a single row (see "Re-encoding");
+   - with an order in force, the boundaries before and after it are eligible cuts, judged
+     between consecutive non-empty row groups (possibly in other inputs). The first input has
+     no boundary before it, and the last none after.
 
-   Otherwise it is out of range.
-2. **Runs.** Kept files are fixed. Each maximal run of consecutive out-of-range inputs is
-   planned on its own: its units are its row groups in order (re-encoded ones by their
-   estimated size), each sized by the sum of its chunks' `total_compressed_size`.
+   Otherwise it is out of range. Its row groups are then classified (see "Re-encoding"):
+   copied, re-encoded, or, when empty, left out.
+2. **Runs and units.** Kept files are fixed. Each maximal run of consecutive out-of-range
+   inputs is planned on its own. Its units are, in data order, its copied row groups and the
+   row groups its re-encoded ones become, each sized by the sum of its chunks'
+   `total_compressed_size`.
+   - A cut before a copied unit, or before the first row group of a re-encoded stretch, is
+     eligible by the cut rule over the source row groups either side. Between row groups
+     re-encoded one to one, the source boundary's eligibility carries over. Between row groups
+     of one resizing run it is eligible, because resizing places boundaries only where the
+     first sort column strictly increases.
+   - `plan` estimates re-encoded units: one to one, each with its source's sizes and rows;
+     resized, the run's compressed bytes, uncompressed bytes and rows split evenly over the
+     planned number of row groups (see "Re-encoding"). `write` plans again over the exact units
+     pass 1 leaves.
 3. **The objective.** Within a run, choose cuts among eligible boundaries that minimise
-   Σ (size / `--file-target` − 1)² over the run's outputs. Ties go to fewer files. It is a 1-D
-   dynamic program over boundaries: O(B²) is fine for B in the thousands, and a window of a few
-   targets either side keeps it linear. This rule:
+   Σ (size − `--file-target`)² over the run's outputs, which is Σ (size / `--file-target` − 1)²
+   scaled by the target squared, computed in 128-bit integers. Ties go to fewer files, then to
+   the plan whose last cut is earliest, then whose cut before that is earliest, and so on. It is
+   a 1-D dynamic program over boundaries. It stays linear in the row-group count, exactly: in an
+   optimal plan no output holds an eligible cut with at least the target on each side (cutting
+   there lowers the cost by 2ab − target², with a and b the two sides), so for an output ending
+   at a boundary only starts within a target's bytes of the latest such cut, or after it, need
+   be tried. This rule:
    - picks the file count by itself;
    - absorbs a row group larger than the target together with its small neighbours, instead of
      stranding them. With row groups of 10, 202 and 10 MiB and a target of 150, it writes one
      222 MiB file, not 10 + 212;
    - writes one file when the run's total is small.
-4. **The floor.** No output is smaller than `--file-min` unless the whole input is. A run that
-   can't reach `--file-min` by itself (e.g. kept 150 | 5 + 2 | kept 150) is merged into its
-   smaller kept neighbour. That neighbour is then rewritten, by byte copy. If the DP can't meet
-   the floor within a run, because eligible boundaries are too sparse, the small output is
-   merged into its smaller neighbour in the same way.
-5. **Sizes.** Plan with chunk bytes, and report actual bytes. The footer and page index come on
-   top, about 70 KB for a 35-row-group file. A single row group larger than `--file-max` makes
-   an output over the range. That is reported as a warning, not refused.
+4. **The floor.** No output is smaller than `--file-min` unless the whole input is.
+   - Within a run, the floor is a constraint of the dynamic program: an output below
+     `--file-min` is allowed only when it is the whole run and the run's total is below the
+     floor. A run whose total reaches the floor therefore always meets it, however sparse its
+     eligible boundaries.
+   - A run whose total is below the floor (e.g. kept 150 | 5 + 2 | kept 150) is merged with its
+     smaller kept neighbour by file size, the one before it on a tie. That neighbour is then
+     out of range: it and any run beyond it join this run, and its row groups are rewritten by
+     byte copy. The boundary between them was an eligible cut, so the merged run can still be
+     cut there if the floor allows. This repeats, for the first such run in data order each
+     time, until no run is below the floor. Each round un-keeps one file, so it ends. A run
+     with no kept neighbour is the whole input, which then is one output.
+   - A run with no units (only empty inputs) writes nothing.
+5. **Sizes.** Plan with chunk bytes, and report file bytes: the footer and page index come on
+   top, about 70 KB for a 35-row-group file. `plan` estimates a rewritten output's file size as
+   its chunk bytes, plus the magic numbers and the footer's fixed part (the key-value metadata,
+   and about 16 bytes per leaf column plus its path), plus, per row group, its input's other
+   bytes per row group (that input's footer row-group entries, page index and bloom filters,
+   averaged). A single row group larger than `--file-max`, or a run whose eligible boundaries
+   are too sparse, makes an output over the range. That is reported as a warning, not refused.
 
 ## Re-encoding
 
 Row groups are copied byte for byte unless one of two things requires re-encoding them.
 
 - **A codec change.** `--compression` with `--recompress always`, or with `mismatch` where a
-  chunk's codec differs. Each affected row group is re-encoded one to one: the row-group
-  boundaries stay where they are.
+  chunk's codec differs. A row group with any such chunk is re-encoded one to one: the row-group
+  boundaries stay where they are. Consecutive such row groups of one input are decoded together.
 - **Row-group resizing**, on only when `--row-group-target` is given. A row group is copied
   only if its uncompressed size is within `[--row-group-min, --row-group-max]`, and it carries
-  the metadata the output requires. Each run of consecutive row groups that fail is decoded
-  together, and re-encoded into row groups aiming at the target. That **splits** large row
-  groups and **merges** small ones.
+  the metadata the output requires. Each maximal run of consecutive non-empty row groups that
+  fail is decoded together, and re-encoded into row groups aiming at the target. That
+  **splits** large row groups and **merges** small ones.
+  - A run may cross input boundaries, so the small row groups at the end of one input and the
+    start of the next merge. It never crosses a kept file, whose row groups are within the
+    bounds.
+  - A run holds only row groups outside the bounds. A row group within them that needs a codec
+    change is re-encoded one to one, even next to a run: boundaries that are already within
+    the bounds stay where they are.
+  - The planned number of row groups for a run is its uncompressed bytes over the target,
+    rounded to the nearest whole number, raised so that none is over the maximum, and at least
+    1 and at most one per row. A run of one row group that would become one (a lone row group
+    below the minimum) is not resized, since nothing would change: it is copied, or re-encoded
+    one to one for a codec change.
   - With an order in force, new row-group boundaries are placed only where the first sort
     column strictly increases.
-  - A row group over the maximum that holds a single row cannot be split. It is copied, and
-    reported as a warning.
+  - A row group over the maximum that holds a single row cannot be split. It counts as within
+    the bounds: it is copied (or re-encoded one to one for a codec change), and reported as a
+    warning.
 
 Whatever the reason, a row group is re-encoded whole. No row group mixes copied and re-encoded
 chunks, even though arrow-rs allows it.
@@ -413,7 +459,33 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
 }
 ```
 
-- `how` is `rewritten`, or, for a kept file, `hardlink`, `reflink` or `copy`.
+- Keys appear in the order shown, pretty-printed, so the same plan prints the same bytes.
+  `input` and `output` are 0-based indices into `inputs` and `outputs`; `row_groups` in
+  `inputs` and `outputs` counts row groups, empty ones included for a kept file.
+- `settings`: `compression` and `recompress` are null without `--compression`;
+  `row_group_resizing` is `{"target", "min", "max"}`, or null with resizing off;
+  `sort_columns` is the order in force as `--sort-column` takes it (`path` or `path:desc`), or
+  null with none; `memory_limit_source` is `--memory-limit`, `cgroup v2`, `cgroup v1` or
+  `/proc/meminfo`.
+- `name` is null in `plan` without `--name`.
+- `how` is `rewritten`, or, for a kept file, `hardlink`, `reflink` or `copy`. In `plan`, which
+  can't know yet how a kept file will be placed (that depends on the output's filesystem), a
+  kept file's `how` is `kept`.
+- `estimated` is true when any of the output's figures is an estimate. A kept file's are exact.
+  In `plan`, a rewritten output's `bytes` is always an estimate (see "Planning", step 5). Where
+  it holds re-encoded row groups, `plan` also estimates its `row_groups`,
+  `max_row_group_uncompressed`, `sort_min`/`sort_max` (as the bounds of their source row
+  groups), and, where resizing splits a run across outputs, its `rows` and `sources`. `write`
+  reports exact figures.
+- `max_page_uncompressed` is the largest uncompressed page that writing the output reads, as
+  well as footers bound it: the largest chunk's `total_uncompressed_size` among its copied row
+  groups and the source row groups its re-encoded ones are decoded from. That is exact, give or
+  take headers and a dictionary page, for a chunk of one page, and an upper bound otherwise:
+  the offset index records only compressed page sizes.
+- `sources` lists, in order, the row groups of each input an output holds, with `mode`
+  `copied`, `reencoded`, or `kept` (the whole file, as is). A source row group that resizing
+  splits across outputs is listed in each. `staging` names the staging file of re-encoded row
+  groups once `write` has staged them, and is absent otherwise.
 - `sort_min`/`sort_max` cover the first sort column, from row-group statistics, and are present
   only with an order in force. Values render by their logical type: integers as integers,
   timestamps as ISO-8601 at their unit's precision (with no zone unless `isAdjustedToUTC`,
@@ -422,8 +494,11 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   binary as `0x` hex, floats as JSON numbers, booleans as JSON booleans. Legacy
   `TIMESTAMP_*`/`TIME_*` converted types are UTC-adjusted, and INT96 renders as a timestamp in
   nanoseconds.
-- `warnings` cover outputs over `--file-max` because of a single row group, and row groups over
-  `--row-group-max` that hold a single row.
+- `warnings` have a `kind`, the `input`, `row_group` and `output` concerned where there is one,
+  and a `detail` in words. `row_group_over_max` is a row group over `--row-group-max` that holds
+  a single row. `output_over_max` is an output over `--file-max`, and says why: a single row
+  group larger than the maximum (naming it), no eligible cut inside it, or cuts that would
+  leave outputs further from the target or below the floor. Warnings also go to stderr.
 
 ## The datanommer workload: things that will bite
 
