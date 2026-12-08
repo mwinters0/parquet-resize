@@ -15,7 +15,7 @@
 //! **Page bounds.** Each chunk's largest page is bounded by its `total_uncompressed_size`.
 //! Given a memory budget, [`read_inputs_bounding_pages`] reads the page headers of every chunk
 //! that bound is too loose for ([`crate::normalize::reads_page_headers`]: times three it
-//! exceeds the budget, or it would cut its decode run's batch), while its input is open
+//! exceeds the budget, or it could cut its decode run's batch), while its input is open
 //! ([`crate::pages`]), and bounds it by its largest page instead (`docs/spec.md`, "Memory and
 //! threads").
 
@@ -151,6 +151,14 @@ pub fn plain_bytes(column: &ColumnChunkMetaData) -> u64 {
     }
 }
 
+/// Whether [`plain_bytes`] bounds `column`'s values' plain size from above: it counts a
+/// fixed-width type's values (all of them, without a null count) at their width, and a byte
+/// array's from its size statistics, but a byte array without them by its encoded size.
+pub fn plain_bytes_bound(column: &ColumnChunkMetaData) -> bool {
+    column.column_type() != parquet::basic::Type::BYTE_ARRAY
+        || column.unencoded_byte_array_data_bytes().is_some()
+}
+
 /// A fixed-width physical type's width in Parquet's plain encoding, a boolean counted as one
 /// byte (`type_length` is a fixed-length byte array's).
 pub fn plain_width(t: parquet::basic::Type, type_length: i32) -> u64 {
@@ -218,6 +226,10 @@ pub struct ChunkSummary {
     pub values: u64,
     /// An estimate of its values' size in the plain encoding ([`plain_bytes`]).
     pub plain_bytes: u64,
+    /// Whether `plain_bytes` is an upper bound on its values' plain size: always for a
+    /// fixed-width type, and for a byte array when the chunk has size statistics
+    /// ([`plain_bytes_bound`]).
+    pub plain_bytes_bound: bool,
     /// Where its bloom filter starts, if it has one.
     pub bloom_offset: Option<u64>,
     /// How it was written, as far as its metadata shows.
@@ -599,6 +611,7 @@ impl<'a> Collector<'a> {
                     decoded_bytes: decoded_bytes(col),
                     values: refuse_negative("value count", col.num_values())?,
                     plain_bytes: plain_bytes(col),
+                    plain_bytes_bound: plain_bytes_bound(col),
                     bloom_offset: col
                         .bloom_filter_offset()
                         .and_then(|o| u64::try_from(o).ok()),

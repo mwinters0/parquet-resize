@@ -31,6 +31,9 @@ xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 arrow-select = { version = "60.2.0", default-features = false }
 proptest = "1.12.0"
 tempfile = "3.27.0"
+# The version `parquet` links: unit tests compare the zstd context sizes the tool computes
+# with the ones zstd gives.
+zstd-safe = { version = "=8.4.0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"

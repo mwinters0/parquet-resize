@@ -84,7 +84,9 @@ use crate::value_hash::{ValueDigest, ValueHash};
 use encode::{Bloom, ChunkTrim, StagingWriter};
 use ranges::ByteRanges;
 use resize::{Cutter, Key, RowSizer, Scale, SortKeys};
-use settings::{BloomProps, ChunkSettings, RowGroupSettings, codec_memory, output_codec};
+use settings::{
+    BloomProps, ChunkSettings, ColumnPages, RowGroupSettings, codec_memory, output_codec,
+};
 use spill::SPILL_BUFFER;
 
 /// What a decoded batch aims at, in bytes, when the budget holds it. Where pages end depends on
@@ -253,8 +255,8 @@ pub fn staging_bytes(inputs: &Inputs, classification: &Classification, options: 
 pub struct RunBudget {
     /// The largest page bound among the run's chunks: `P`.
     pub largest_page: u64,
-    /// What each column writer holds for its row group: `H`.
-    pub per_column: u64,
+    /// What the column writers hold for their row group, summed over the leaf columns: `n·H`.
+    pub writers: u64,
     /// What a decoded batch aims at, in bytes: `S`.
     pub batch_bytes: u64,
     /// The encoder threads: `T`.
@@ -268,13 +270,20 @@ pub struct RunBudget {
 /// assembled, and its compressed copy.
 const PER_THREAD: u64 = 2 * DEFAULT_PAGE_SIZE as u64;
 
+/// What a column writer holds for its row group besides its codec's state: a page being
+/// filled, a dictionary, and a spill buffer.
+const WRITER_BUFFERS: u64 =
+    DEFAULT_PAGE_SIZE as u64 + DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT as u64 + SPILL_BUFFER as u64;
+
 /// How decode run `run` spends `limits`, with `blooms` the bytes its writers' bloom filters may
 /// hold ([`ResizeSetup::bloom_memory`]):
 /// - decoding holds `3P`, with `P` the run's largest page bound, and the encoder of the column
 ///   that page is in may hold the value again, encoded and compressed: `2P` more;
-/// - each of the `n` leaf column writers holds, for its row group, a page being filled, a
+/// - each leaf column `c`'s writer holds, for its row group, a page being filled, a
 ///   dictionary, a spill buffer and its codec's state:
-///   `H = page limit + dictionary page limit + spill buffer + codec memory`;
+///   `H_c = page limit + dictionary page limit + spill buffer + codec_c`, with `codec_c` its
+///   codec's memory for the largest page it can compress ([`column_pages`],
+///   [`codec_memory`]); `n·H` is their sum;
 /// - what is left, `R = budget − 5P − n·H − blooms`, goes first to the batch, `S = min(BATCH_MAX, R /
 ///   4)`, which counts twice (the Arrow arrays, and the levels computed from them), and the
 ///   rest to threads, `2 × page limit` each: `T = clamp((R − 2S) / (2 × page limit), 1,
@@ -287,25 +296,28 @@ pub fn run_budget(
     blooms: u64,
 ) -> RunBudget {
     let requested = options.compression.map(|c| c.codec);
-    let mut largest_page = 0u64;
-    let mut codec = 0u64;
-    for &id in &run.row_groups {
-        let rg = inputs.row_group(id);
-        largest_page = largest_page.max(page_bound(rg));
-        for chunk in &rg.chunks {
-            if let Ok(c) = output_codec(chunk.codec, requested) {
-                codec = codec.max(codec_memory(c));
-            }
-        }
-    }
-    let leaves = inputs.file_level.schema.num_columns() as u64;
-    let per_column = DEFAULT_PAGE_SIZE as u64
-        + DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT as u64
-        + SPILL_BUFFER as u64
-        + codec;
+    let rgs: Vec<&RowGroupSummary> = run
+        .row_groups
+        .iter()
+        .map(|&id| inputs.row_group(id))
+        .collect();
+    let largest_page = rgs.iter().map(|rg| page_bound(rg)).max().unwrap_or(0);
+    let leaves = inputs.file_level.schema.num_columns();
+    let writers = (0..leaves)
+        .map(|c| {
+            let largest = column_pages(inputs, run, c).largest();
+            let codec = rgs
+                .iter()
+                .filter_map(|rg| output_codec(rg.chunks[c].codec, requested).ok())
+                .map(|codec| codec_memory(codec, largest))
+                .max()
+                .unwrap_or(0);
+            WRITER_BUFFERS + codec
+        })
+        .fold(0u64, u64::saturating_add);
     let fixed = largest_page
         .saturating_mul(5)
-        .saturating_add(leaves.saturating_mul(per_column))
+        .saturating_add(writers)
         .saturating_add(blooms);
     let rest = limits.memory_budget.saturating_sub(fixed);
     let batch_bytes = (rest / 4).min(BATCH_MAX);
@@ -317,21 +329,79 @@ pub fn run_budget(
         .saturating_add(PER_THREAD.saturating_mul(threads as u64));
     RunBudget {
         largest_page,
-        per_column,
+        writers,
         batch_bytes,
         threads,
         planned,
     }
 }
 
+/// What bounds the pages leaf column `c`'s writer compresses in decode run `run`
+/// ([`ColumnPages::largest`]), from the run's chunks of the column. A codec change writes one
+/// row group per source row group, so its row groups hold one source chunk's values; a resize
+/// run's may hold all of the run's.
+pub fn column_pages(inputs: &Inputs, run: &DecodeRun, c: usize) -> ColumnPages {
+    use parquet::basic::Type as PhysicalType;
+    let descr = inputs.file_level.schema.column(c);
+    let v1 = writer_version(inputs, &run.row_groups) == WriterVersion::PARQUET_1_0;
+    let byte_type = matches!(
+        descr.physical_type(),
+        PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+    );
+    let resize = matches!(run.kind, DecodeKind::Resize { .. });
+    let combine = |a: u64, b: u64| {
+        if resize {
+            a.saturating_add(b)
+        } else {
+            a.max(b)
+        }
+    };
+    let mut pages = ColumnPages {
+        physical: descr.physical_type(),
+        type_length: descr.type_length(),
+        def_bits: bit_width(descr.max_def_level()),
+        rep_bits: bit_width(descr.max_rep_level()),
+        v1,
+        page_bound: 0,
+        values: 0,
+        plain_bytes: Some(0),
+        delta_byte_array: false,
+    };
+    for &id in &run.row_groups {
+        let chunk = &inputs.row_group(id).chunks[c];
+        pages.page_bound = pages.page_bound.max(chunk.max_page);
+        pages.values = combine(pages.values, chunk.values);
+        pages.plain_bytes = pages
+            .plain_bytes
+            .zip(chunk.plain_bytes_bound.then_some(chunk.plain_bytes))
+            .map(|(a, b)| combine(a, b));
+        pages.delta_byte_array |= match chunk.settings.encoding {
+            Some(e) => e == parquet::basic::Encoding::DELTA_BYTE_ARRAY,
+            None => byte_type && !v1,
+        };
+    }
+    pages
+}
+
+/// The bits a level of at most `max` takes.
+fn bit_width(max: i16) -> u32 {
+    u16::try_from(max).map_or(0, |m| 16 - m.leading_zeros())
+}
+
 /// Whether a chunk of `uncompressed` bytes, of codec `chunk_codec`, in row groups of `leaves` leaf
 /// columns, must have its page headers read for its largest page, rather than be bounded by its
 /// size (`docs/spec.md`, "Memory and threads"): when its size, times three, exceeds `budget`,
 /// so the run could be refused for a page it doesn't have; or when a decode run whose largest
-/// page bound is that size could not have a full batch ([`run_budget`]: `5P + n·H` leaves less
-/// than `4 × BATCH_MAX`), though one with a small page could. A batch cut down for a bound the
-/// pages don't reach would make outputs depend on the memory limit. `codec` is
-/// `--compression`'s, or `None`.
+/// page bound is that size could not have a full batch where one with a small page could. A
+/// batch cut down for a bound the pages don't reach would make outputs depend on the memory
+/// limit. `codec` is `--compression`'s, or `None`.
+///
+/// The second test brackets [`run_budget`]'s `n·H`, which depends on each column's page
+/// bounds and so on the run: a run with small pages could have a full batch if its writers
+/// held the least they can, every codec at its smallest (`n·H_min + 4 × BATCH_MAX` within the
+/// budget), and this chunk's size as `P` could cut it if they held the most, every codec at
+/// its level's full context (`5 × size + n·H_max + 4 × BATCH_MAX` over the budget). A chunk
+/// whose size could cut no run's batch is left bounded by its size.
 pub fn reads_page_headers(
     uncompressed: u64,
     chunk_codec: parquet::basic::CompressionCodec,
@@ -344,13 +414,13 @@ pub fn reads_page_headers(
     if size * 3 > budget {
         return true;
     }
-    let codec_bytes = output_codec(chunk_codec, codec).map_or(0, codec_memory);
-    let per_column = DEFAULT_PAGE_SIZE as u64
-        + DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT as u64
-        + SPILL_BUFFER as u64
-        + codec_bytes;
-    let full_batch = u128::from(per_column) * leaves as u128 + 4 * u128::from(BATCH_MAX);
-    full_batch < budget && size * 5 + full_batch > budget
+    let writers = |largest_page: u64| {
+        let codec_bytes =
+            output_codec(chunk_codec, codec).map_or(0, |c| codec_memory(c, largest_page));
+        u128::from(WRITER_BUFFERS + codec_bytes) * leaves as u128
+    };
+    let batch = 4 * u128::from(BATCH_MAX);
+    writers(0) + batch < budget && size * 5 + writers(u64::MAX) + batch > budget
 }
 
 /// How many rows of a row group of `rows` rows and `decoded` bytes decoded make a batch of

@@ -534,8 +534,9 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
     `total_uncompressed_size`, unless that is too loose for the budget: unless that × 3
     exceeds the budget (the run could be refused for a page it doesn't have), or a decode run
     with that as its largest page could not have a full batch where a small page would leave
-    room for one (`5 × size + n·H + 4 × 64 MiB` exceeds the budget, and `n·H + 4 × 64 MiB`
-    doesn't; `n·H` with the chunk's output codec; see below). The batch would otherwise be cut
+    room for one (`5 × size + n·H + 4 × 64 MiB` exceeds the budget with every codec state at
+    its level's largest, and `n·H + 4 × 64 MiB` doesn't with every one at its smallest; codec
+    states with the chunk's output codec; see below). The batch would otherwise be cut
     for a page the chunk doesn't have, and the outputs' bytes would depend on the memory limit:
     under a 4 GiB limit, a 717 MB chunk whose largest page is 415 MB got one-row batches and
     one thread, where that page leaves a 15 MB batch and 8 threads (`findings.md`). Then
@@ -559,7 +560,8 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   at once where the filesystem lacks it), created on the first spill, so nothing is left
   behind however the run ends; the pages are read back one at a time when the row group is
   written to staging. arrow-rs cuts a byte-array page once it reaches the page size, splitting
-  its input to do so, so a page holds at most about two large values (`findings.md`).
+  its input to do so, so a page of large values holds at most about two of them
+  (`findings.md`).
 - **Threads.** Pass 1 stages up to `W` decode runs at once, `W` being `--threads` or the CPU
   quota, each on a worker thread of its own. One column can hold nearly all of a row's bytes
   (`findings.md`, "Pass 1 keeps one core busy"), so columns alone leave the other cores idle;
@@ -591,13 +593,29 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
     encoded and compressed: `2P` more;
   - each leaf column's writer holds, for its row group, a page being filled, a dictionary, its
     spill buffer and its codec's state: `H_c = 1 MiB + 1 MiB + 256 KiB + codec_c`, summed
-    over the columns (`Σ H_c`, written `n·H` below). A zstd context is sized by zstd for the
-    source it compresses, and grows to the largest it has seen, which it keeps for the
-    writer's life. So `codec_c` is zstd's own estimate of a context at the output level for
-    the largest page column `c`'s writer can compress: at most about the page size limit plus
-    two of the column's values, so the largest of the page size limit and twice the column's
-    page bound. That is about 17 MiB at level 15 for a column of small values, and level 15's
-    full 68 MiB only for a column whose pages pass 2 MiB. brotli is taken as 64 MiB, the
+    over the columns (`Σ H_c`, written `n·H` below). zstd sizes a context for the source it
+    compresses, grows it when a source needs more, and keeps it for the writer's life. So
+    `codec_c` is the largest context zstd sizes, at the output level, for a page of at most
+    the largest page column `c`'s writer can compress (zstd's parameters for sources up to 16,
+    128 and 256 KiB are their own, and can need more than a larger source's). arrow-rs checks
+    a page against its limit (1 MiB, data page or dictionary) after each mini-batch
+    (`findings.md`), so that largest page is the smaller of:
+    - the limit, plus one mini-batch, plus one value (arrow-rs exempts a `DELTA_BYTE_ARRAY`
+      page's first value from the limit). A fixed-width type's mini-batch of up to 20,000
+      values is written unsplit while 20,000 values fit the limit; any other is split by its
+      values' sizes into windows of at most twice the values that fit, so at most twice the
+      limit and two values. A value is at most its width, or, for a byte array, the column's
+      page bound;
+    - the column's values in one output row group (a source row group's for a codec change,
+      the run's for a resize run): 9/8 of their plain size, plus 9 bytes a value where
+      `DELTA_BYTE_ARRAY` may be written, where the footers bound the plain size (a fixed-width
+      type always, a byte array with size statistics);
+
+    plus, in data pages v1, the page's levels, which are compressed with its values. A page cut
+    at its limit is over 1 MiB, and zstd sizes a source over a power of two as the next one: at
+    level 15 a column of narrow fixed-width values gets 32.5 MiB, a byte-array column 64.5 MiB
+    (the level's full parameters, for any page over 2 MiB), and 16.5 MiB or less only a column
+    whose output row group holds less than about 1 MiB of it. brotli is taken as 64 MiB, the
     others as 1 MiB;
   - a resize run's writers build bloom filters at their starting size (see "Metadata"), and
     folding one makes a copy: `B`, twice their sum;

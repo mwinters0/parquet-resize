@@ -206,11 +206,11 @@ write_batch_internal` (`column/writer/mod.rs:564-690`) cuts each `write` call in
 counted from the call's start, `write_batch_size` values each (1024 by default), or
 `data_page_row_count_limit` (20,000) when the call's levels are compact, e.g. a nullable column
 with no null in the call (`:622`); it checks the page's size and row count after each
-mini-batch (`should_add_data_page`, `:1143`). The same values written in other batches can
+mini-batch (`should_add_data_page`, `:1206`). The same values written in other batches can
 therefore make other pages, and `write_batch_size` alone can't prevent it. For byte arrays,
 `ByteBudgetChunker` (`column/writer/byte_budget_chunker.rs`) splits a mini-batch that could
-overflow the page, so a page holds at most about two values past its size limit. Re-check: read
-those lines.
+overflow the page, so a page of values each larger than the limit holds at most two of them
+(see "How large a page arrow-rs compresses" below). Re-check: read those lines.
 
 **Column writers take their properties from a file writer.** `ArrowRowGroupWriterFactory::
 try_new` copies the properties of the `SerializedFileWriter` it is given
@@ -231,12 +231,60 @@ so after `finish` (`:315-320`, which writes the footer and flushes) it fails wit
 finished". The tool calls `finish` and fsyncs its own handle on the file.
 
 **zstd's memory.** Each column writer has its own codec, and the zstd codec keeps one bulk
-compressor, created at the first page and reused (`compression.rs:525-590`). A context sized for
-a source over 256 KiB at level L holds the window plus hash and chain tables, about
-`2^windowLog + 4·2^hashLog + 4·2^chainLog`, with the parameters in zstd's
-`lib/compress/clevels.h` (`zstd-sys-2.2.0+zstd.1.6.0`): level 15 is windowLog 22, chainLog 23,
-hashLog 23, so 4 + 32 + 32 MiB; level 22 is 27/27/25, so 128 + 512 + 128 MiB. Smaller sources
-get smaller parameters. Re-check: read the table.
+compressor, created at the first page and reused (`compression.rs:525-590`), which compresses
+each page in one `ZSTD_compress2` call. zstd (`zstd-sys-2.2.0+zstd.1.6.0`, `lib/compress/`)
+sizes the context for that call's source: `ZSTD_getCParams_internal` takes the level's
+parameters for the source's size class (over 256 KiB, up to 256, 128 or 16 KiB;
+`clevels.h`), and `ZSTD_adjustCParams_internal` shrinks `windowLog` to the source's, `hashLog`
+to `windowLog + 1`, and for the binary-tree strategies (`btlazy2` and up) `chainLog` to
+`windowLog + 1`. `ZSTD_resetCCtx_internal` then sizes the workspace by
+`ZSTD_estimateCCtxSize_usingCCtxParams_internal`: the hash and chain tables at 4 bytes an
+entry, the optimal parser's state for `btopt` and up, the row match finder's tags for
+`greedy` to `lazy2`, long-distance matching's table where zstd turns it on (`btopt` and up
+with a 128 MiB window: level 22 with a source over 64 MiB), and one block's sequence store;
+the source itself serves as the window, so a one-shot context holds no window buffer. It grows
+the workspace when a source needs more and keeps it, shrinking it only after more than 128
+calls in a row that each needed under a third of it (`ZSTD_cwksp_check_wasteful`). `ZSTD_sizeof_CCtx` at level 15: 16.5 MiB after a source of at most
+1 MiB, 32.5 MiB up to 2 MiB, and 64.5 MiB (2^23-entry hash and chain tables) for anything
+larger; at level 22, 257 MiB for a 16 MiB source and 705 MiB past 64 MiB. A size class's
+parameters can need more than the next larger class's: level 4 takes 1.49 MiB for a 128 KiB
+source and 1.12 MiB for 256 KiB. The tool repeats this computation
+(`normalize::settings::zstd_context_bytes`); zstd-safe doesn't expose
+`ZSTD_estimateCCtxSize_usingCParams`, and the crate forbids `unsafe`. Re-check: its unit test
+`zstd_context_sizes_are_zstds_own` compares it with `CCtx::sizeof` after a `compress2` at every
+level, at each size class's edges.
+
+**How large a page arrow-rs compresses.** What a column writer hands its codec, from
+`column/writer/`:
+- A data page v1 is its repetition levels, definition levels and values, compressed together
+  (`mod.rs:1549-1582`); a v2 page compresses its values only, and its levels are stored
+  uncompressed (`:1583-1630`). A dictionary page is compressed too (`:1774-1795`).
+- The data page limit (1 MiB) and the dictionary page limit (1 MiB) are checked after each
+  mini-batch (`should_add_data_page`, `:1206`; `should_dict_fallback`, `:1159`), so a page is
+  its limit plus at most one mini-batch. A page of a column without repetition also ends at
+  20,000 rows, so it holds at most 39,999 values. A page cut at its limit is over 1 MiB.
+- A mini-batch is 1,024 values, or 20,000 where the levels are compact (`:622`).
+  `ByteBudgetChunker` leaves it whole when a fixed-width type's whole mini-batch fits the
+  limit (`byte_budget_chunker.rs:118`), and otherwise counts how many of the mini-batch's leading
+  values fit: for a fixed-width type `limit / width` (`encoder.rs:531-545`), for a byte array
+  the values until their plain size passes the limit, the one passing it included
+  (`arrow_writer/byte_array.rs:1146-1185`). The budget is the whole data page limit, or what is
+  left of the dictionary's (`byte_budget_chunker.rs:147-190`). It then writes windows of that
+  many values, at most twice as many on a nullable column (`:254`). A window holds at most two
+  values each larger than the limit; one of smaller values holds about the limit plus a value,
+  so a page is at most about the limit, twice the limit and two values.
+- `DELTA_BYTE_ARRAY` exempts a page's first value from the limit when it alone passes it
+  (`set_page_size_exemption`, `:1194`), so such a page may hold that value besides. Data
+  pages v2 fall back to `DELTA_BYTE_ARRAY` for byte arrays and fixed-length byte arrays when no
+  encoding is set (`fallback_encoding`, `:1982`).
+- Levels take at most `1 + bit width` bytes per 8 values (`RleEncoder::max_buffer_size`,
+  `encodings/rle.rs:116`), with a 4-byte length in a v1 page.
+
+What arrow-rs doesn't bound: windows after the first in a mini-batch reuse the first's count,
+so a mini-batch whose leading values are small and later ones large can make a page larger than
+the limit and two values; and an Arrow dictionary array's values are never measured
+(`arrow_writer/byte_array.rs:900`), so its mini-batches are never split. The tool's
+codec term takes the bound above (spec, "Memory and threads"). Re-check: read those lines.
 
 ## arrow-rs `parquet` 60.2.0: bloom filters and statistics truncation
 
@@ -517,9 +565,10 @@ or `awk '{print $14+$15}' /proc/<pid>/stat` twice, 10 s apart, against the clock
 
 Each `staged run` line gives the memory planned for the decode run (`5P + n·H + B + 2S +
 T·2 MiB`, spec "Memory and threads") and the process's peak RSS while it ran (`VmHWM`, reset
-as the run starts, so it also counts what the allocator still held from the run before). With
-14 leaf columns at zstd(15), `n·H` is 984 MiB. Under the 8 GiB limit (budget 6,603,512,144
-bytes, 6.15 GiB) every run got the full 64 MiB batch and 8 threads: the budget never bound.
+as the run starts, so it also counts what the allocator still held from the run before). These
+runs planned every column writer's zstd(15) context at its largest, 68 MiB, so with 14 leaf
+columns `n·H` was 984 MiB in each. Under the 8 GiB limit (budget 6,603,512,144 bytes, 6.15
+GiB) every run got the full 64 MiB batch and 8 threads: the budget never bound.
 
 | Month | Runs | Largest page bound `P` | Planned for that run | Its peak RSS | Largest peak RSS (its planned) |
 |---|---|---|---|---|---|
@@ -540,25 +589,22 @@ bytes, 6.15 GiB) every run got the full 64 MiB batch and 8 threads: the budget n
   planned 5,202 MiB) at 3,333 MiB, both well under `5P` + `n·H` + batches. Above everything
   else the process held, each peak is about 3–4 × `P`; at 8 GiB every `P` here is a chunk's
   size, so an upper bound on the real page.
-- **`n·H` errs high.** Runs whose pages are all small (2014-06, `P` ≤ 10 MiB) peaked at
-  380–404 MiB for the whole process, 2 × 64 MiB of batch included, against 984 MiB planned for
-  codec state alone: a column writer's zstd context averaged under 20 MiB, not 68. zstd sizes a
-  context to its source when the size is known, as it is for a page:
-  `ZSTD_adjustCParams_internal` (`lib/compress/zstd_compress.c` in
-  `zstd-sys-2.2.0+zstd.1.6.0`) shrinks `windowLog` to the
-  source's, `hashLog` to `windowLog + 1`, and for `btlazy2` (level 15) `chainLog` to
-  `windowLog + 1`. A 1 MiB page therefore gets 2^20 + 4·2^21 + 4·2^21 bytes, 17 MiB, and only
-  pages over 2 MiB get level 15's full 68 MiB. The formula is kept: it errs high, which under
-  8 GiB costs nothing (the batch and threads are at their maximum anyway); a small limit would
-  get smaller batches or fewer threads than it could afford.
+- **Codec state at the level's largest errs high.** Runs whose pages are all small (2014-06,
+  `P` ≤ 10 MiB) peaked at 380–404 MiB for the whole process, 2 × 64 MiB of batch included,
+  against 984 MiB planned for codec state alone: a column writer's zstd context averaged under
+  20 MiB. zstd sizes a context to the pages it compresses ("zstd's memory" above): 16.5 MiB at
+  level 15 for pages of at most 1 MiB, and the level's full 64.5 MiB only for pages over 2 MiB.
+  So each column's codec term follows the largest page its writer can compress (spec, "Memory
+  and threads"); that bound is an upper one, so `n·H` still errs high where the pages are
+  smaller than it.
 - **The bloom term** was zero in every run: neither the daily files nor the coalesced months
   have bloom filters. It is unmeasured.
 - **Pass 2** holds a fixed buffer: 29 MB resident for the whole process in the copy-only runs.
   After a re-encoding pass 1, its `pass 2 peak RSS` (300–590 MB) is what the allocator still
   held from pass 1.
 
-Re-check: the `staged run` lines in each run's `stderr` under `--scratch`; `P` is `(planned −
-n·H − 2S − T·2 MiB) / 5` with the line's batch `S` and threads `T`.
+Re-check: the `staged run` lines in each run's `stderr` under `--scratch`; for these runs `P`
+is `(planned − 984 MiB − 2S − T·2 MiB) / 5` with the line's batch `S` and threads `T`.
 
 ## Resizing on real data
 
@@ -619,9 +665,9 @@ page), which leaves a 15 MB batch and 8 threads: so bounded, the run wrote 5,528
 months have none, and the coalesced tree's one larger chunk (2,368 MiB) is over a third of the
 budget, so its headers are read anyway.
 
-So a chunk's headers are also read when its size, as `P`, would cut its run's batch where a
-small page wouldn't (`5 × size + n·H + 4 × 64 MiB` over the budget, `n·H + 4 × 64 MiB`
-within it). Where the real pages are small, the outputs are then those of any larger limit:
+So a chunk's headers are also read when its size, as `P`, could cut its run's batch where a
+small page wouldn't (`5 × size + n·H + 4 × 64 MiB` over the budget with every codec state at
+its level's largest, `n·H + 4 × 64 MiB` within it with every one at its smallest). Where the real pages are small, the outputs are then those of any larger limit:
 `tests/reencode.rs`, `a_chunk_whose_size_would_cut_the_batch_is_bounded_by_its_pages` (an 8
 MiB chunk of 1 MiB pages, a budget 20 MiB above `n·H + 4 × 64 MiB`) checks the full batch and
 byte-identical outputs. Re-check: re-encode that one file under `--memory-limit 4GiB` and under

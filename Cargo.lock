@@ -750,6 +750,7 @@ dependencies = [
  "tempfile",
  "thiserror",
  "xxhash-rust",
+ "zstd-safe",
 ]
 
 [[package]]

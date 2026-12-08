@@ -115,18 +115,28 @@ When an item is settled, delete it here and leave the spec saying what is.
   never bound on the acceptance months (every run got the full batch and 8 threads; the largest
   peak RSS was 3.33 GB of the 6.15 GiB budget; findings, "Memory: what pass 1 holds"), so the
   reserve and margin are untested against this tool's own overheads under a tight limit.
-- **The codec term of the encoder formula errs high**: 68 MiB of zstd(15) state per column
-  writer, where pages of at most 1 MiB get a context of about 17 MiB (findings). Harmless at
-  8 GiB; under a small limit it shrinks batches and threads more than needed. Sizing it from
-  each column's largest page would follow zstd. brotli's 64 MiB is still unmeasured.
+- **The codec term bounds each column's largest page from arrow-rs's limits and the row
+  group's values** (spec "Memory and threads"; findings, "How large a page arrow-rs
+  compresses"). It is sound for what arrow-rs bounds, but arrow-rs doesn't bound everything: a
+  mini-batch whose leading values are small and later ones large gets windows sized by the
+  small ones, and an Arrow dictionary array's mini-batches are never split, so either can make
+  a page larger than the term assumes; and a `DELTA_BYTE_ARRAY` source stores a value as a
+  suffix, so its page bound doesn't bound the value. The context is then sized for a larger
+  page than planned, by up to the level's full context per column (64.5 MiB at zstd(15)).
+  The other way, the term errs high wherever pages are smaller than their bound: a column of
+  short strings whose pages stay near 1 MiB is planned at 64.5 MiB at zstd(15) where its
+  context takes 32.5. Measuring the contexts on real data (`staged run` peaks against the
+  plan) would show how far. brotli's 64 MiB is still unmeasured.
 - **Byte-identical outputs across memory limits only while the budget holds a full 64 MiB
   batch**: arrow-rs cuts pages every 20,000 values counted from each write call, so page
   boundaries depend on batch boundaries (findings).
 - **Which chunks' page headers are read** (spec "Memory and threads"): those three times
-  over the budget, and those whose size as the page bound would cut their run's batch. The
-  second test counts `n·H` with the chunk's own output codec and leaves out the bloom term, which
-  is known only once a resize run is planned, so a resize run with large bloom filters can
-  still get a batch cut by a loose bound.
+  over the budget, and those whose size as the page bound could cut their run's batch. The
+  second test brackets `n·H`, every codec state at its smallest for "a small page leaves a full
+  batch" and at its level's largest for "this size cuts it", with the chunk's own output codec
+  for every column, so it reads headers in some cases where they change nothing. It leaves out
+  the bloom term, which is known only once a resize run is planned, so a resize run with large
+  bloom filters can still get a batch cut by a loose bound.
 
 ## Known gaps and untested paths
 

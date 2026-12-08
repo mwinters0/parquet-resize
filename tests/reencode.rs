@@ -449,15 +449,16 @@ fn a_budget_too_small_for_a_full_batch_decodes_row_by_row_and_round_trips() {
     let fx = Fixture::new();
     let inputs = three_inputs(&fx);
     let (out, staging) = dirs(&fx, "tiny");
-    // A budget of 16 MiB: zstd(9)'s writers alone are estimated above it, so every batch is
-    // one row, and one thread encodes.
+    // A budget of 12 MiB: the column writers alone are estimated above it (each holds 2.25
+    // MiB of page, dictionary and spill buffer before its codec's state), so every batch is one
+    // row, and one thread encodes.
     let args = [
         "--file-target",
         "1GiB",
         "--compression",
         "zstd(9)",
         "--memory-limit",
-        "400MiB",
+        "396MiB",
         "--threads",
         "8",
     ];
@@ -574,7 +575,7 @@ fn a_chunk_whose_size_would_cut_the_batch_is_bounded_by_its_pages() {
     // times the whole chunk, though three times it fits: so the chunk's size alone wouldn't be
     // refused, but would cut the batch (as a 717 MB chunk of small pages did under 4 GiB).
     let leaves = footer(&a).file_metadata().schema_descr().num_columns() as u64;
-    let per_column = (2 << 20) + SPILL_BUFFER as u64 + codec_memory(Compression::SNAPPY);
+    let per_column = (2 << 20) + SPILL_BUFFER as u64 + codec_memory(Compression::SNAPPY, u64::MAX);
     let wanted = leaves * per_column + 4 * BATCH_MAX + (20 << 20);
     // Above 640 MiB the budget is 80% of the limit less 256 MiB.
     let limit = (wanted + (256 << 20)).div_ceil(80) * 100;
