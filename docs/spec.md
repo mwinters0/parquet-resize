@@ -942,7 +942,7 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   archives, never compiled, so one runner builds both platforms without emulation, and its
   binaries are the release's. Its base must be the build image's Debian release (the script
   refuses another); both carry glibc 2.41 (`findings.md`). Root by default; callers pass
-  `--user`. GHCR makes a new package private: it is made public by hand once.
+  `--user`. The first push (v0.1.0) made the package public, linked to this public repository.
 - **Locally**, `mise run release-build` builds, archives and runs this host's target under
   rootless podman, and `mise run release-rehearse` runs the suite, that, and the image built
   from the archive and run. The `/release` skill (`.claude/skills/release/`) prepares a release:

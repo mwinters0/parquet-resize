@@ -82,11 +82,10 @@ cleanup strips every line opening with `#`. In the editor instead, use
 `git -c core.commentChar=';' tag -a v<V> <SHA>`.
 
 Say that **the tag must be annotated** (the publish workflow refuses a lightweight one, and a
-draft built from another commit), that **publishing is final** (a mistake is a new version),
-and that **GHCR makes a new package private**: after the first release, while
-`gh api users/mwinters0/packages/container/parquet-resize --jq .visibility` says `private` (a
-token without `read:packages` reads it as not found), the maintainer makes it public in the
-package's settings, once.
+draft built from another commit), and that **publishing is final** (a mistake is a new
+version). The image is public: v0.1.0's first push made the package public, linked to this
+repository (`skopeo inspect --no-creds docker://ghcr.io/mwinters0/parquet-resize:<V>` reads
+it); if a later check finds it private, it is made public in the package's settings.
 
 A stale draft (a build of a commit that will not be released) blocks the next
 `release-build` of that version: delete it with `gh release delete v<V>` first.
