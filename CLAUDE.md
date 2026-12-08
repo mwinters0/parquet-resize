@@ -55,7 +55,8 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
    increases). Apply the `--file-min` floor. Planning is deterministic. `plan` stops here and
    prints the manifest.
 3. **`normalize`** (pass 1, only when needed): re-encode row groups for a codec change, or
-   resize them when `--row-group-target` is given, into staging files. Column settings mirror
+   resize them when `--row-group-target` is given, into staging files, several decode runs at
+   once. Column settings mirror
    the inputs, and the order-sensitive value hash is checked against the staging file.
    `normalize::resize` holds the cut rule (rows measured by their plain-encoded size, cut only
    where the first sort column strictly increases) and the bloom filter sizing.
@@ -87,9 +88,11 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
   a fixed buffer and never holds a chunk. Decoding holds one page whole, so a page the budget
   can't hold is refused up front. The writer spills pages to staging. Values reach ~450 MB and
   row groups GiBs uncompressed. Production is an 8 GiB pod.
-- **Sequential I/O.** Production storage is an HDD. Read inputs in order, write outputs in
-  order, and keep at most one input open at a time. The only parallelism is column encoding
-  within one row group.
+- **Sequential reads.** Production storage is an HDD. One thread reads inputs, in order, with
+  at most one open at a time; pass 2 writes outputs in order. Pass 1 stages several decode runs
+  at once (each from its compressed bytes read into memory, admitted against the memory
+  budget), and encodes a run's columns in parallel; nothing else is parallel. A run's bytes
+  never depend on what runs beside it.
 - **Linear in the row-group count.** A month can have thousands of row groups.
 - **Size files by compressed bytes, row groups by uncompressed bytes.**
 - stdout carries the manifest only. Progress goes to stderr, one line per output.

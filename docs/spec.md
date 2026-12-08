@@ -84,9 +84,10 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
   73400320 bytes, 8 thread(s), 41.07s; memory planned 1514738688 (batch 67108864), peak RSS
   1203765248`), and one line per output once it is written and verified, giving its name, how
   it was made, row groups, bytes and seconds (`wrote part01.parquet (rewritten): 35 row
-  group(s), 157286400 bytes, 2.31s`). A decode run's line gives the memory planned for it (see
-  "Memory and threads") and the most the process held resident while it ran (`VmHWM`, reset as
-  the run starts; `unknown` where it can't be read), and for a resize run the aim per row group
+  group(s), 157286400 bytes, 2.31s`). Decode runs are staged several at once, so their lines
+  come in the order the runs finish. A decode run's line gives the memory planned for it (see
+  "Memory and threads") and the most the process has held resident since pass 1 began
+  (`VmHWM`, reset as pass 1 starts; `unknown` where it can't be read), and for a resize run the aim per row group
   and the smallest and largest `total_byte_size` written (`resized, aiming at 134217728:
   120795955 to 140509184 bytes uncompressed`). The last line gives the peak RSS of pass 2.
   `plan` prints a summary line and the warnings there instead. `write` prints the manifest
@@ -112,7 +113,7 @@ memory pays for.
 | `--no-sort-order` | keeps no sort order, whatever the inputs declare | off |
 | `--bloom-fpp P` / `--bloom-ndv N` | override how recomputed bloom filters are sized | sized from the source filters |
 | `--memory-limit B` | overrides the discovered memory limit | discovered |
-| `--threads N` | overrides the discovered CPU quota: the most threads that encode columns | discovered |
+| `--threads N` | overrides the discovered CPU quota: the most decode runs staged at once, and the most threads that encode one run's columns | discovered |
 | `--staging-dir DIR` | where re-encoded row groups are staged, and the writer spills pages | `--out-dir` |
 
 A Parquet file records its codec (`ZSTD`) but not the level (`findings.md`). So
@@ -373,10 +374,17 @@ Re-encoded bytes are written twice and read once more. That is accepted, because
 compressing are expected to cost far more. Each staging file is deleted as soon as pass 2 has
 copied its last row group.
 
-**Pass 1** executes the plan's decode runs in data order. For each:
-- it opens the run's inputs one at a time, in order (a codec-change run lies within one input;
-  a resize run may span several), checks each is the size, row-group count and row counts
-  planned (or refuses, exit 3), and reads the run's row groups in order with the Arrow reader, in
+**Pass 1** stages the plan's decode runs several at once (see "Memory and threads",
+"Threads"). Each run is independent of the others: its staged bytes depend only on its own row
+groups and the options, never on which runs are staged beside it. For each run:
+- one thread, the reader, opens the run's inputs one at a time, in order (a codec-change run lies
+  within one input; a resize run may span several), checks each is the size, row-group count and
+  row counts planned (or refuses, exit 3), reads the compressed bytes of the run's row groups into
+  memory, and closes the input. Runs are read in data order, one after another, so the inputs are
+  read sequentially and at most one is open. A run too large to hold its compressed bytes beside
+  its decoding (see "Memory and threads") is instead staged alone, read from its input as it is
+  decoded;
+- a worker decodes the run's row groups in order with the Arrow reader, from those bytes, in
   batches sized in bytes (see "Memory and threads"). Rows are never reordered;
 - it encodes them into one staging file for the run in `--staging-dir`,
   `.parquet-resize-<pid>-run<NNNNN>.staging.parquet`, created exclusively and tracked like a
@@ -550,21 +558,34 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   behind however the run ends; the pages are read back one at a time when the row group is
   written to staging. arrow-rs cuts a byte-array page once it reaches the page size, splitting
   its input to do so, so a page holds at most about two large values (`findings.md`).
-- **Threads.** Within a re-encoded row group, columns are encoded in parallel (the public
-  `ArrowColumnWriter` API): each batch's leaf columns, and its top-level columns for the value
-  hash, are tasks that up to T scoped threads take in turn; closing a row group's column
-  writers is parallel too. Each column's writer sees its values in the same order whatever T,
-  so the bytes written don't depend on it. Decoding, all I/O, and pass 2 run on one thread. Row
-  groups and files are therefore written in order, and the disk sees sequential I/O.
-  Overlapping the decode of one row group with the encode of the previous one is left to
-  measurement. For each decode run, with `P` its largest page bound and `n` the leaf columns:
+- **Threads.** Pass 1 stages up to `W` decode runs at once, `W` being `--threads` or the CPU
+  quota, each on a worker thread of its own. One column can hold nearly all of a row's bytes
+  (`findings.md`, "Pass 1 keeps one core busy"), so columns alone leave the other cores idle;
+  runs are what pgdt's parallel row-group writers parallelize too. The reader thread (see
+  "Re-encoding") admits runs in data order: the next run starts once a worker is free and its
+  planned memory (below), plus its compressed bytes, fits within the budget beside the planned
+  memory of the runs in flight; a run that fits only alone waits until no other run is in
+  flight. Within a run, columns are encoded in parallel too (the public `ArrowColumnWriter`
+  API): each batch's leaf columns, and its top-level columns for the value hash, are tasks that
+  up to T scoped threads take in turn; closing a row group's column writers is parallel too.
+  Each column's writer sees its values in the same order whatever T, W or the runs beside it, so
+  the bytes written don't depend on them. Threads across runs may exceed the CPU quota; the
+  quota then throttles them, which costs no more than the work. Inputs are read by the reader
+  alone, in order. Workers write their staging and spill files at once, so writes to
+  `--staging-dir` interleave; pass 2 runs on one thread, and writes outputs in order. For each
+  decode run, with `P` its largest page bound and `n` the leaf columns:
   - decoding holds `3P`, and the encoder of that page's column may hold its value again,
     encoded and compressed: `2P` more;
   - each leaf column's writer holds, for its row group, a page being filled, a dictionary, its
-    spill buffer and its codec's state: `H = 1 MiB + 1 MiB + 256 KiB + codec`. A zstd
-    context grows to the window plus hash and chain tables for its level's parameters for
-    inputs over 256 KiB, `2^windowLog + 4·2^hashLog + 4·2^chainLog` (68 MiB at level 15),
-    and keeps that for the writer's life; brotli is taken as 64 MiB, the others as 1 MiB;
+    spill buffer and its codec's state: `H_c = 1 MiB + 1 MiB + 256 KiB + codec_c`, summed
+    over the columns (`Σ H_c`, written `n·H` below). A zstd context is sized by zstd for the
+    source it compresses, and grows to the largest it has seen, which it keeps for the
+    writer's life. So `codec_c` is zstd's own estimate of a context at the output level for
+    the largest page column `c`'s writer can compress: at most about the page size limit plus
+    two of the column's values, so the largest of the page size limit and twice the column's
+    page bound. That is about 17 MiB at level 15 for a column of small values, and level 15's
+    full 68 MiB only for a column whose pages pass 2 MiB. brotli is taken as 64 MiB, the
+    others as 1 MiB;
   - a resize run's writers build bloom filters at their starting size (see "Metadata"), and
     folding one makes a copy: `B`, twice their sum;
   - what is left, `R = budget − 5P − n·H − B`, goes first to the batch,
@@ -573,10 +594,11 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   - and the rest to threads, each holding a page assembled and its compressed copy:
     `T = clamp((R − 2S) / 2 MiB, 1, --threads or the CPU quota)`.
 
-  The codec states are budgeted at their largest (`n·H` is about 420 MiB for six columns at
-  zstd(15)), and they don't depend on T; the threads themselves cost little. zstd sizes a
-  context to its source, so a column whose pages are at most 1 MiB holds about 17 MiB at level
-  15, and the estimate errs high for all but the columns holding giant values (`findings.md`).
+  A run's planned memory is `5P + n·H + B + 2S + T·2 MiB`, and admission counts it plus the
+  run's compressed bytes. `S` and `T` are computed against the whole budget, never the share
+  the runs in flight leave, so a run's batches, and with them its bytes, are the same however
+  many runs are staged beside it. The codec states don't depend on T; the threads themselves
+  cost little.
 - **Footers** are small: 1.7 MB for a month of 879 row groups (`findings.md`). Planning keeps
   only what it needs per row group (sizes, sort-column statistics, and per chunk its codec,
   page bound and writer settings). Each input's full footer and page index is read again when
