@@ -232,6 +232,20 @@ class Image(unittest.TestCase):
             with self.subTest(archs), self.assertRaisesRegex(r.ReleaseError, "holds"):
                 r.platform_digests(raw, "sha256:" + hashlib.sha256(raw.encode()).hexdigest())
 
+    def test_a_printed_manifest_matches_with_or_without_a_trailing_newline(self):
+        raw = self.index(["amd64", "arm64"])
+        digest = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
+        self.assertEqual(sorted(r.platform_digests(raw + "\n", digest)), ["amd64", "arm64"])
+        self.assertIn(digest, r.raw_digests(raw))
+
+    def test_both_image_builds_name_the_containerfile(self):
+        # Docker looks for `Dockerfile` unless told; the staged file is `Containerfile`.
+        text = Path(r.__file__).read_text()
+        for step in ("def step_image(", "def step_push("):
+            body = text[text.index(step):].split("\ndef ", 1)[0]
+            with self.subTest(step):
+                self.assertIn('"-f", str(Path(ctx) / "Containerfile")', body)
+
     def test_the_digest_from_the_environment_is_validated(self):
         self.assertIsNone(r.digest_from_env({}))
         good = "sha256:" + "f" * 64

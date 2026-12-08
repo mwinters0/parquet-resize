@@ -652,12 +652,18 @@ def digest_from_env(env: Mapping[str, str]) -> str | None:
     return digest
 
 
+def raw_digests(raw: str) -> set[str]:
+    """The digests a manifest printed by `imagetools inspect --raw` may have: of the bytes as
+    printed, and without one trailing newline, should the printer add one."""
+    forms = {raw, raw[:-1] if raw.endswith("\n") else raw}
+    return {"sha256:" + hashlib.sha256(f.encode()).hexdigest() for f in forms}
+
+
 def platform_digests(raw: str, digest: str) -> dict[str, str]:
     """Each platform's manifest digest from an index's raw bytes, held to the index's own
     `digest`, refusing an index of other platforms than the release's."""
-    got = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
-    if got != digest:
-        raise ReleaseError(f"the index read back as {got}, not {digest}")
+    if digest not in raw_digests(raw):
+        raise ReleaseError(f"the index read back as {sorted(raw_digests(raw))}, not {digest}")
     manifests = json.loads(raw).get("manifests", [])
     found = {m["platform"]["architecture"]: m["digest"] for m in manifests if m.get("platform", {}).get("os") == "linux"}
     if sorted(found) != sorted(TARGETS.values()) or len(manifests) != len(TARGETS):
@@ -681,7 +687,7 @@ def step_image(dist: Path = DIST) -> int:
     version, mtime = cargo_version(), commit_time()
     with tempfile.TemporaryDirectory(prefix="image-", dir=dist) as ctx:
         stage_context(dist, version, Path(ctx), mtime, [target])
-        run([*container(), "build", "--platform", f"linux/{TARGETS[target]}",
+        run([*container(), "build", "-f", str(Path(ctx) / "Containerfile"), "--platform", f"linux/{TARGETS[target]}",
              *build_args(version, head_commit(), source_url(), mtime),
              "--tag", f"{LOCAL_IMAGE}:{version}", ctx])  # fmt: skip
     print(f"{LOCAL_IMAGE}:{version}: linux/{TARGETS[target]}", flush=True)
@@ -702,7 +708,8 @@ def step_push(env: Mapping[str, str], dist: Path = DIST) -> int:
     with tempfile.TemporaryDirectory(prefix="image-", dir=dist) as ctx:
         stage_context(dist, version, Path(ctx), mtime, list(TARGETS))
         meta = Path(ctx) / "metadata.json"
-        run([*engine, "buildx", "build", "--builder", BUILDER, "--platform", platforms(),
+        run([*engine, "buildx", "build", "--builder", BUILDER, "-f", str(Path(ctx) / "Containerfile"),
+             "--platform", platforms(),
              "--provenance=false", "--sbom=false",
              *build_args(version, head_commit(), f"https://github.com/{repo}", mtime),
              "--output", f"type=image,name={name},push-by-digest=true,name-canonical=true,push=true,rewrite-timestamp=true",
@@ -757,9 +764,8 @@ def step_tag_image(env: Mapping[str, str]) -> int:
          f"{name}@{digest}"])  # fmt: skip
     for t in tags:
         raw = run([*engine, "buildx", "imagetools", "inspect", "--raw", f"{name}:{t}"])
-        held = "sha256:" + hashlib.sha256(raw.encode()).hexdigest()
-        if held != digest:
-            raise ReleaseError(f"{name}:{t} names {held}, not the pushed {digest}")
+        if digest not in raw_digests(raw):
+            raise ReleaseError(f"{name}:{t} names {sorted(raw_digests(raw))}, not the pushed {digest}")
     print(f"{name}: {', '.join(tags)} name {digest}", flush=True)
     return 0
 
