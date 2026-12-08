@@ -379,13 +379,15 @@ copied its last row group.
 groups and the options, never on which runs are staged beside it. For each run:
 - one thread, the reader, opens the run's inputs one at a time, in order (a codec-change run lies
   within one input; a resize run may span several), checks each is the size, row-group count and
-  row counts planned (or refuses, exit 3), reads the compressed bytes of the run's row groups into
-  memory, and closes the input. Runs are read in data order, one after another, so the inputs are
-  read sequentially and at most one is open. A run too large to hold its compressed bytes beside
-  its decoding (see "Memory and threads") is instead staged alone, read from its input as it is
-  decoded;
+  row counts planned (or refuses, exit 3), reads the run's compressed bytes into memory (its row
+  groups' column chunks, by the byte ranges their footer gives, and for a codec change the bloom
+  filters it carries), and closes the input. Runs are read in data order, one after another, so
+  the inputs are read sequentially and at most one is open. A run too large to hold its
+  compressed bytes beside its decoding (see "Memory and threads") is instead staged alone, on
+  the reader thread, once no other run is in flight, read from its input as it is decoded;
 - a worker decodes the run's row groups in order with the Arrow reader, from those bytes, in
-  batches sized in bytes (see "Memory and threads"). Rows are never reordered;
+  batches sized in bytes (see "Memory and threads"). A read outside the bytes read into memory
+  is an error (exit 3), never a read of the file. Rows are never reordered;
 - it encodes them into one staging file for the run in `--staging-dir`,
   `.parquet-resize-<pid>-run<NNNNN>.staging.parquet`, created exclusively and tracked like a
   temp file. A codec change
@@ -563,17 +565,28 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   (`findings.md`, "Pass 1 keeps one core busy"), so columns alone leave the other cores idle;
   runs are what pgdt's parallel row-group writers parallelize too. The reader thread (see
   "Re-encoding") admits runs in data order: the next run starts once a worker is free and its
-  planned memory (below), plus its compressed bytes, fits within the budget beside the planned
-  memory of the runs in flight; a run that fits only alone waits until no other run is in
-  flight. Within a run, columns are encoded in parallel too (the public `ArrowColumnWriter`
-  API): each batch's leaf columns, and its top-level columns for the value hash, are tasks that
-  up to T scoped threads take in turn; closing a row group's column writers is parallel too.
+  planned memory (below), plus its compressed bytes, fits within the budget beside what the
+  runs in flight were admitted with; a run that fits only alone waits until no other run is in
+  flight. Its column chunks' bytes are known from the footers read at the start; the bloom
+  filters a codec change carries are measured from the input's footer once it is opened, and if
+  they make the run no longer fit, the reader waits again, with the input open, before reading
+  it. A run holds what it was admitted with until it is staged and checked. Within a run,
+  columns are encoded in parallel too (the public `ArrowColumnWriter` API): each batch's leaf
+  columns, and its top-level columns for the value hash, are tasks that up to T scoped threads
+  take in turn; closing a row group's column writers is parallel too.
   Each column's writer sees its values in the same order whatever T, W or the runs beside it, so
   the bytes written don't depend on them. Threads across runs may exceed the CPU quota; the
   quota then throttles them, which costs no more than the work. Inputs are read by the reader
-  alone, in order. Workers write their staging and spill files at once, so writes to
-  `--staging-dir` interleave; pass 2 runs on one thread, and writes outputs in order. For each
-  decode run, with `P` its largest page bound and `n` the leaf columns:
+  alone, in order. Each worker sends what it staged back to the reader, which reports runs in
+  the order they finish. The first run to fail (or the reader, admitting one) stops the others:
+  they check the same flag a signal sets, at every batch and page, and the reader admits no
+  more. The error reported is that of the earliest run, in data order, that failed for a reason
+  of its own, a signal included, not of one that stopped because another failed; a worker's
+  panic is re-raised once every run has stopped. Staging files are created, and tracked, by the
+  reader before a worker writes to them, so however pass 1 ends none is left. Workers write
+  their staging and spill files at once, so writes to `--staging-dir` interleave; pass 2 runs
+  on one thread, and writes outputs in order. For each decode run, with `P` its largest page
+  bound and `n` the leaf columns:
   - decoding holds `3P`, and the encoder of that page's column may hold its value again,
     encoded and compressed: `2P` more;
   - each leaf column's writer holds, for its row group, a page being filled, a dictionary, its
@@ -877,10 +890,16 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
    - **Test hooks.** Debug builds, and only they (`cfg(debug_assertions)`), read
      `PARQUET_RESIZE_TEST_HOOKS` (`src/test_hooks.rs`): pause at a named stage until a signal
      or a resume file, so a signal or a full disk arrives at a known point; skip the hard link
-     or the reflink for kept files, so each fallback runs; and two faults (staged row groups
+     or the reflink for kept files, so each fallback runs; two faults (staged row groups
      without `sorting_columns`, resize cuts inside ties) that pass 1's verification must catch
-     (exit 4). A release build contains none of them, nor the variable's name. Tests that need
-     them are ignored under `--release`.
+     (exit 4); a failure or a panic injected into chosen decode runs; and a report of the
+     most decode runs in flight at once. A release build contains none of them, nor the
+     variable's name. Tests that need them are ignored under `--release`.
+   - **Decode runs at once** (`tests/parallel.rs`), through the built binary: runs held in
+     flight together write the bytes one run at a time writes; a budget that holds one run
+     admits one at a time, with the same plans and bytes; a run that fails while others are in
+     flight is the error reported (the earliest in data order, when two do); and a panic or
+     a signal stops every run in flight. Each leaves nothing behind.
 3. **Acceptance on real data.** A `uv` script (`acceptance/run.py`, PEP 723: Python, pyarrow
    and duckdb pinned) runs the tool inside a memory-limited container, through this repo's own
    wrapper, a reduced copy of the pipeline's. It runs over a reflink copy of the pipeline's

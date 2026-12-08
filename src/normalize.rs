@@ -6,10 +6,21 @@
 //! unknown, [`check_reencodable`] a schema the Arrow writer or the value hash can't handle, and
 //! [`check_pages`] a page the memory budget can't decode.
 //!
-//! [`normalize`] then executes the plan's decode runs in order. For each, it opens the run's
-//! inputs one at a time, in order, reads its row groups in order with the Arrow reader, in
-//! batches sized in bytes ([`RunBudget`]), and hands them to a [`StagingWriter`], which encodes
-//! columns in parallel into the run's staging file and hashes the values
+//! [`normalize`] then stages the plan's decode runs, several at once. The calling thread is the
+//! reader: it goes through the runs in data order, works out each one's [`RunBudget`] against
+//! the whole budget, and admits it once a worker is free (at most `--threads` or the CPU quota
+//! in flight) and its planned memory plus its compressed bytes fit in the budget beside those
+//! of the runs in flight. To admit a run, it opens the run's inputs one at a time, in order,
+//! checks each is as planned, reads the run's column chunks (and the bloom filters a codec
+//! change carries) into memory ([`ranges`]), closes the input, creates the run's staging file,
+//! and hands the bytes to a worker thread. So only this thread reads inputs, in order, with at
+//! most one open. A run whose planned memory plus compressed bytes exceed the budget is staged
+//! alone, on the reader thread, once nothing else is in flight, read from its input as it is
+//! decoded.
+//!
+//! A run is staged the same way wherever its bytes come from: its row groups are decoded in
+//! order with the Arrow reader, in batches sized in bytes, and handed to a [`StagingWriter`],
+//! which encodes columns in parallel into the run's staging file and hashes the values
 //! ([`crate::value_hash`]). Where staged row groups begin is all that differs by kind:
 //! - a codec change ([`DecodeKind::Recompress`]) begins one at each source row group, so the
 //!   boundaries stay where they are, with the source's settings, and carries its bloom filters;
@@ -21,30 +32,45 @@
 //! Once the staging file is written and fsynced, it is decoded again and hashed, and the two
 //! hashes must match. What each run staged comes back as a [`StagedRun`]: the exact
 //! [`StagedUnit`]s `write` re-plans with, and the file pass 2 copies them from.
+//!
+//! Workers send what they staged back over a channel, and the reader reports each run as it
+//! finishes. The first failure aborts the rest: every run checks the stop flag, which an abort
+//! sets as a signal does, at every batch and page, and the reader admits no more. The error
+//! reported is that of the earliest run, in data order, that failed for a reason of its own
+//! (a signal included), not one that stopped for the abort. Every staging file is created and
+//! tracked on the reader thread before a worker writes to it, so an error, a signal or a panic
+//! leaves none behind.
 
 pub mod encode;
+pub mod ranges;
 pub mod resize;
 pub mod settings;
 pub mod spill;
 
 use std::cmp::Ordering;
+use std::collections::VecDeque;
 use std::fs::File;
+use std::ops::Range;
+use std::panic::AssertUnwindSafe;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
 use std::time::Instant;
 
 use arrow_array::RecordBatch;
 use arrow_schema::ArrowError;
 use parquet::arrow::arrow_reader::{
-    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder,
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReader,
+    ParquetRecordBatchReaderBuilder,
 };
 use parquet::basic::Compression;
 use parquet::bloom_filter::Sbbf;
 use parquet::errors::ParquetError;
-use parquet::file::metadata::{PageIndexPolicy, RowGroupMetaData};
+use parquet::file::metadata::{ColumnChunkMetaData, PageIndexPolicy, RowGroupMetaData};
 use parquet::file::properties::{
     DEFAULT_BLOOM_FILTER_FPP, DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT, DEFAULT_PAGE_SIZE,
     EnabledStatistics, WriterProperties, WriterVersion,
 };
+use parquet::file::reader::ChunkReader;
 
 use crate::assemble::{SourceFile, created_by};
 use crate::error::{Error, Result};
@@ -56,6 +82,7 @@ use crate::plan::{Classification, DecodeKind, DecodeRun, StagedUnit, page_bound}
 use crate::signals::Stop;
 use crate::value_hash::{ValueDigest, ValueHash};
 use encode::{Bloom, ChunkTrim, StagingWriter};
+use ranges::ByteRanges;
 use resize::{Cutter, Key, RowSizer, Scale, SortKeys};
 use settings::{BloomProps, ChunkSettings, RowGroupSettings, codec_memory, output_codec};
 use spill::SPILL_BUFFER;
@@ -364,7 +391,8 @@ pub struct Staged<'a> {
     pub threads: usize,
     pub batch_bytes: u64,
     /// The memory the run was planned to hold ([`RunBudget::planned`]), and the most the
-    /// process held resident while it ran ([`crate::limits::peak_rss`]), if that can be read.
+    /// process has held resident since pass 1 began ([`crate::limits::peak_rss`]), every run in
+    /// flight included, if that can be read.
     pub planned_memory: u64,
     pub peak_rss: Option<u64>,
     /// A resize run's aim per row group (its `total_byte_size` over the planned count), and
@@ -413,9 +441,11 @@ pub fn staging_path(dir: &Path, run: usize) -> PathBuf {
     ))
 }
 
-/// Pass 1: stages every decode run of `classification`, in order, into `staging_dir`, and
-/// returns what each staged. Every staging file is tracked in `temps`. Calls `progress` once
-/// per run. Checks `stop` at every batch, and in every encoder at every page.
+/// Pass 1: stages every decode run of `classification` into `staging_dir`, several at once (see
+/// the module's documentation), and returns what each staged, in run order. Every staging file
+/// is tracked in `temps` before anything is written to it. Calls `progress` once per run, on
+/// the calling thread, in the order runs finish. Checks `stop` at every batch, and in every
+/// encoder at every page; the first run to fail stops the others the same way.
 #[allow(clippy::too_many_arguments)]
 pub fn normalize(
     inputs: &Inputs,
@@ -427,61 +457,367 @@ pub fn normalize(
     stop: &Stop,
     progress: &mut dyn FnMut(&Staged),
 ) -> Result<Vec<StagedRun>> {
-    let runs = classification.decode_runs.len();
-    let mut staged = Vec::with_capacity(runs);
-    for (r, run) in classification.decode_runs.iter().enumerate() {
-        stop.check()?;
-        let started = Instant::now();
-        let setup = match run.kind {
-            DecodeKind::Resize { .. } => Some(resize_setup(inputs, run, options)?),
-            DecodeKind::Recompress => None,
-        };
-        let blooms = setup.as_ref().map_or(0, |s| s.bloom_memory);
-        let budget = run_budget(inputs, run, options, limits, blooms);
-        let measured = crate::limits::reset_peak_rss();
-        let s = stage_run(
+    let runs = &classification.decode_runs;
+    let pass = stop.abortable();
+    let measured = crate::limits::reset_peak_rss();
+    let mut outcome = Outcome {
+        staged: (0..runs.len()).map(|_| None).collect(),
+        failures: Vec::new(),
+        panic: None,
+    };
+    std::thread::scope(|scope| {
+        // A panic on this thread stops the workers too, before the scope waits for them.
+        let _abort = AbortOnUnwind(&pass);
+        let (tx, rx) = mpsc::channel::<Done>();
+        let mut flight = Flight {
             inputs,
-            r,
-            run,
-            setup.as_ref(),
-            options,
-            staging_dir,
-            &budget,
-            temps,
-            stop,
-        )?;
-        progress(&Staged {
-            run: r,
             runs,
-            input: run.row_groups[0].input,
-            row_groups: s.units.len(),
-            path: &s.path,
-            bytes: s.source.bytes,
-            threads: budget.threads,
-            batch_bytes: budget.batch_bytes,
-            planned_memory: budget.planned,
-            peak_rss: crate::limits::peak_rss().filter(|_| measured),
-            resized: match run.kind {
-                DecodeKind::Resize { row_groups: count } => {
-                    let total: u64 = run
-                        .row_groups
-                        .iter()
-                        .map(|&id| inputs.row_group(id).uncompressed_bytes)
-                        .fold(0, u64::saturating_add);
-                    let sizes = s.units.iter().map(|u| u.uncompressed_bytes);
-                    Some((
-                        total / count.max(1),
-                        sizes.clone().min().unwrap_or(0),
-                        sizes.max().unwrap_or(0),
-                    ))
+            rx,
+            running: Vec::new(),
+            workers: limits.threads.max(1),
+            budget: limits.memory_budget,
+            most: 0,
+            measured,
+            pass: &pass,
+            outcome: &mut outcome,
+            progress: &mut *progress,
+        };
+        for (r, run) in runs.iter().enumerate() {
+            if pass.stopping() {
+                break;
+            }
+            let admitted = match admit(inputs, run, options, limits, &mut flight) {
+                Ok(Some(admitted)) => admitted,
+                Ok(None) => break,
+                Err(e) => {
+                    flight.fail(r, e);
+                    break;
                 }
-                DecodeKind::Recompress => None,
-            },
-            seconds: started.elapsed().as_secs_f64(),
-        });
-        staged.push(s);
+            };
+            let path = staging_path(staging_dir, r);
+            let out = match temps.create(&path) {
+                Ok(out) => out,
+                Err(e) => {
+                    flight.fail(r, e);
+                    break;
+                }
+            };
+            let Admitted {
+                setup,
+                budget,
+                source,
+                need,
+            } = admitted;
+            let job = move |pass: &Stop| {
+                stage_run(
+                    inputs,
+                    r,
+                    run,
+                    setup.as_ref(),
+                    options,
+                    staging_dir,
+                    &budget,
+                    source,
+                    out,
+                    path,
+                    pass,
+                )
+            };
+            if need > limits.memory_budget {
+                // Staged alone, here, read from its input: nothing else is in flight.
+                flight.most = flight.most.max(1);
+                let started = Instant::now();
+                let result = job(&pass);
+                flight.finish(Done {
+                    run: r,
+                    budget,
+                    seconds: started.elapsed().as_secs_f64(),
+                    result: Ok(result),
+                });
+                continue;
+            }
+            flight.running.push((r, need));
+            flight.most = flight.most.max(flight.running.len());
+            let (tx, pass) = (tx.clone(), pass.clone());
+            scope.spawn(move || {
+                let started = Instant::now();
+                let result = std::panic::catch_unwind(AssertUnwindSafe(|| job(&pass)));
+                if !matches!(result, Ok(Ok(_) | Err(Error::Aborted))) {
+                    pass.abort();
+                }
+                // The reader takes in every run in flight before it returns, so this is
+                // received, unless the reader is unwinding from a panic.
+                let _ = tx.send(Done {
+                    run: r,
+                    budget,
+                    seconds: started.elapsed().as_secs_f64(),
+                    result,
+                });
+            });
+        }
+        drop(tx);
+        flight.drain();
+        crate::test_hooks::in_flight(flight.most);
+    });
+    let Outcome {
+        staged,
+        failures,
+        panic,
+    } = outcome;
+    if let Some(payload) = panic {
+        // `temps` removes every staging file as the panic unwinds through its owner.
+        std::panic::resume_unwind(payload);
     }
-    Ok(staged)
+    if let Some((_, e)) = failures.into_iter().min_by_key(|(r, _)| *r) {
+        return Err(e);
+    }
+    stop.check()?;
+    Ok(staged
+        .into_iter()
+        .map(|s| s.expect("every run is staged unless one failed or a stop came"))
+        .collect())
+}
+
+/// What pass 1 has come to: each run's staging, the runs that failed for a reason of their
+/// own (not an abort), and a worker's panic.
+struct Outcome {
+    staged: Vec<Option<StagedRun>>,
+    failures: Vec<(usize, Error)>,
+    panic: Option<Box<dyn std::any::Any + Send>>,
+}
+
+/// A run done, sent by its worker.
+struct Done {
+    run: usize,
+    budget: RunBudget,
+    seconds: f64,
+    result: std::thread::Result<Result<StagedRun>>,
+}
+
+/// Aborts pass 1 if dropped while the reader thread panics.
+struct AbortOnUnwind<'a>(&'a Stop);
+
+impl Drop for AbortOnUnwind<'_> {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.abort();
+        }
+    }
+}
+
+/// The runs in flight, as the reader thread sees them.
+struct Flight<'a, 'p> {
+    inputs: &'a Inputs,
+    runs: &'a [DecodeRun],
+    rx: mpsc::Receiver<Done>,
+    /// Each run in flight, and the memory it was admitted with.
+    running: Vec<(usize, u64)>,
+    /// The most runs in flight at once, and the memory budget they share.
+    workers: usize,
+    budget: u64,
+    /// The most runs that have been in flight at once.
+    most: usize,
+    /// Whether the peak RSS was reset as pass 1 began.
+    measured: bool,
+    pass: &'a Stop,
+    outcome: &'a mut Outcome,
+    progress: &'a mut (dyn FnMut(&Staged) + 'p),
+}
+
+impl Flight<'_, '_> {
+    /// Waits, taking in the runs that finish, until a run that holds `need` bytes may start:
+    /// a worker is free and `need` fits in the budget beside the runs in flight, or nothing is
+    /// in flight. Returns `false` if pass 1 is stopping instead.
+    fn wait(&mut self, need: u64) -> bool {
+        loop {
+            if self.pass.stopping() {
+                return false;
+            }
+            let held = self
+                .running
+                .iter()
+                .fold(0u64, |sum, &(_, m)| sum.saturating_add(m));
+            if self.running.is_empty()
+                || (self.running.len() < self.workers && held.saturating_add(need) <= self.budget)
+            {
+                return true;
+            }
+            let done = self.rx.recv().expect("a worker in flight always sends");
+            self.finish(done);
+        }
+    }
+
+    /// Takes in every run still in flight.
+    fn drain(&mut self) {
+        while !self.running.is_empty() {
+            let done = self.rx.recv().expect("a worker in flight always sends");
+            self.finish(done);
+        }
+    }
+
+    /// Records `error` as run `r`'s failure, and stops the others, unless it is an abort.
+    fn fail(&mut self, r: usize, error: Error) {
+        if matches!(error, Error::Aborted) {
+            return;
+        }
+        self.pass.abort();
+        self.outcome.failures.push((r, error));
+    }
+
+    /// Takes in a finished run: reports it, or records its failure or panic.
+    fn finish(&mut self, done: Done) {
+        let r = done.run;
+        self.running.retain(|&(k, _)| k != r);
+        let staged = match done.result {
+            Ok(Ok(staged)) => staged,
+            Ok(Err(e)) => return self.fail(r, e),
+            Err(payload) => {
+                self.pass.abort();
+                self.outcome.panic.get_or_insert(payload);
+                return;
+            }
+        };
+        if !self.pass.stopping() {
+            let run = &self.runs[r];
+            (self.progress)(&Staged {
+                run: r,
+                runs: self.runs.len(),
+                input: run.row_groups[0].input,
+                row_groups: staged.units.len(),
+                path: &staged.path,
+                bytes: staged.source.bytes,
+                threads: done.budget.threads,
+                batch_bytes: done.budget.batch_bytes,
+                planned_memory: done.budget.planned,
+                peak_rss: crate::limits::peak_rss().filter(|_| self.measured),
+                resized: match run.kind {
+                    DecodeKind::Resize { row_groups: count } => {
+                        let total: u64 = run
+                            .row_groups
+                            .iter()
+                            .map(|&id| self.inputs.row_group(id).uncompressed_bytes)
+                            .fold(0, u64::saturating_add);
+                        let sizes = staged.units.iter().map(|u| u.uncompressed_bytes);
+                        Some((
+                            total / count.max(1),
+                            sizes.clone().min().unwrap_or(0),
+                            sizes.max().unwrap_or(0),
+                        ))
+                    }
+                    DecodeKind::Recompress => None,
+                },
+                seconds: done.seconds,
+            });
+        }
+        self.outcome.staged[r] = Some(staged);
+    }
+}
+
+/// A run admitted to pass 1: how it is written, and its inputs, read into memory or to be
+/// read as it is decoded.
+struct Admitted {
+    setup: Option<ResizeSetup>,
+    budget: RunBudget,
+    source: RunInputs,
+    /// The memory it is admitted with: its planned memory and its compressed bytes.
+    need: u64,
+}
+
+/// Admits decode run `run`, on the reader thread: works out its budget, waits in `flight`
+/// until it may start, opens its inputs one at a time and checks each, and reads its bytes into
+/// memory. A run too large to hold its bytes beside its decoding (its planned memory and
+/// compressed bytes over the budget) waits until nothing else is in flight instead, and keeps
+/// its first input open, to be read as the run is decoded. `None` if pass 1 stops while it
+/// waits.
+fn admit(
+    inputs: &Inputs,
+    run: &DecodeRun,
+    options: &Options,
+    limits: &Limits,
+    flight: &mut Flight,
+) -> Result<Option<Admitted>> {
+    let setup = match run.kind {
+        DecodeKind::Resize { .. } => Some(resize_setup(inputs, run, options)?),
+        DecodeKind::Recompress => None,
+    };
+    let blooms = setup.as_ref().map_or(0, |s| s.bloom_memory);
+    let budget = run_budget(inputs, run, options, limits, blooms);
+    // Its column chunks, as the footers summarize them.
+    let chunks = run
+        .row_groups
+        .iter()
+        .map(|&id| inputs.row_group(id).compressed_bytes)
+        .fold(0u64, u64::saturating_add);
+    let mut need = budget.planned.saturating_add(chunks);
+    if !flight.wait(need) {
+        return Ok(None);
+    }
+    let mut parts = run.row_groups.chunk_by(|a, b| a.input == b.input);
+    let part = parts.next().expect("a run has row groups");
+    let first = OpenInput::open(inputs, part[0].input)?;
+    let carries = matches!(run.kind, DecodeKind::Recompress);
+    let first_ranges = run_ranges(inputs, part, &first, carries)?;
+    if carries {
+        // The bloom filters it carries, which only the input's own footer measures.
+        let held = first_ranges
+            .iter()
+            .fold(0u64, |sum, r| sum.saturating_add(r.end - r.start));
+        if held > chunks {
+            need = budget.planned.saturating_add(held);
+            if !flight.wait(need) {
+                return Ok(None);
+            }
+        }
+    }
+    if need > limits.memory_budget {
+        return Ok(Some(Admitted {
+            setup,
+            budget,
+            source: RunInputs::Streaming(Some(first)),
+            need,
+        }));
+    }
+    let mut loaded = VecDeque::new();
+    loaded.push_back(first.into_memory(inputs, &first_ranges, flight.pass)?);
+    for part in parts {
+        let open = OpenInput::open(inputs, part[0].input)?;
+        let ranges = run_ranges(inputs, part, &open, false)?;
+        loaded.push_back(open.into_memory(inputs, &ranges, flight.pass)?);
+    }
+    Ok(Some(Admitted {
+        setup,
+        budget,
+        source: RunInputs::Loaded(loaded),
+        need,
+    }))
+}
+
+/// The byte ranges of input `open` that a run decodes, `part` being the run's row groups in
+/// it: their column chunks, and if `carries`, their bloom filters. Refuses the input if a row
+/// group's rows are not those planned.
+fn run_ranges(
+    inputs: &Inputs,
+    part: &[RowGroupId],
+    open: &OpenInput,
+    carries: bool,
+) -> Result<Vec<Range<u64>>> {
+    let mut ranges = Vec::new();
+    for &id in part {
+        open.check_rows(inputs, id)?;
+        let summary = inputs.row_group(id);
+        let rg = open.metadata.metadata().row_group(id.row_group);
+        for (c, column) in rg.columns().iter().enumerate() {
+            let (start, len) = column.byte_range();
+            ranges.push(start..start.saturating_add(len));
+            if carries
+                && summary.chunks[c].settings.bloom_filter
+                && let Some(bloom) = open.bloom_range(inputs, id, c, column)?
+            {
+                ranges.push(bloom);
+            }
+        }
+    }
+    Ok(ranges)
 }
 
 /// A Parquet error while reading `label`: an I/O error (exit 5), or a file that can't be
@@ -510,10 +846,19 @@ fn arrow_read_error(label: &str, path: &Path, what: &str, e: ArrowError) -> Erro
     }
 }
 
-/// An input open for decoding: its file and footer, checked against its planning summary.
+/// Where an open input's bytes are read from as its row groups are decoded.
+enum InputBytes {
+    /// The file, as decoding reaches them.
+    File(File),
+    /// Memory: the ranges the reader thread read ([`OpenInput::into_memory`]).
+    Memory(ByteRanges),
+}
+
+/// An input open for decoding: its footer, checked against its planning summary, and its
+/// bytes.
 struct OpenInput {
     index: usize,
-    file: File,
+    bytes: InputBytes,
     metadata: ArrowReaderMetadata,
     label: String,
 }
@@ -549,7 +894,7 @@ impl OpenInput {
         }
         Ok(OpenInput {
             index: i,
-            file,
+            bytes: InputBytes::File(file),
             metadata,
             label,
         })
@@ -564,6 +909,72 @@ impl OpenInput {
         Ok(slot.as_ref().expect("just opened"))
     }
 
+    /// Refuses the input if its row group `id.row_group` has not the rows planned.
+    fn check_rows(&self, inputs: &Inputs, id: RowGroupId) -> Result<()> {
+        let planned = inputs.row_group(id).rows;
+        let rows = self.metadata.metadata().row_group(id.row_group).num_rows();
+        if u64::try_from(rows).ok() != Some(planned) {
+            return Err(changed(
+                &self.label,
+                format!("row group {} has {rows} rows, not {planned}", id.row_group),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Where the bloom filter of `column`, column `c` of row group `id`, lies in the file, if
+    /// it has one: as its footer gives it, or else its header and bitset, the header taken at
+    /// its largest. Reads the filter's header if the footer has no length.
+    fn bloom_range(
+        &self,
+        inputs: &Inputs,
+        id: RowGroupId,
+        c: usize,
+        column: &ColumnChunkMetaData,
+    ) -> Result<Option<Range<u64>>> {
+        let Some(offset) = column
+            .bloom_filter_offset()
+            .and_then(|o| u64::try_from(o).ok())
+        else {
+            return Ok(None);
+        };
+        let input = &inputs.files[self.index];
+        let len = match column
+            .bloom_filter_length()
+            .and_then(|l| u64::try_from(l).ok())
+        {
+            Some(len) => len,
+            None => {
+                let InputBytes::File(file) = &self.bytes else {
+                    unreachable!("ranges are found before they are read")
+                };
+                let bitset = resize::bitset_bytes_at(file, offset, input.bytes)
+                    .map_err(|e| bloom_error(inputs, id, c, e))?;
+                BLOOM_HEADER_MAX.saturating_add(bitset)
+            }
+        };
+        Ok(Some(offset..offset.saturating_add(len).min(input.bytes)))
+    }
+
+    /// Reads `ranges` of the input into memory, checking `stop` as it goes, and closes its file.
+    fn into_memory(self, inputs: &Inputs, ranges: &[Range<u64>], stop: &Stop) -> Result<Self> {
+        let InputBytes::File(file) = &self.bytes else {
+            return Ok(self);
+        };
+        let input = &inputs.files[self.index];
+        let read = ranges::read(
+            file,
+            input.bytes,
+            &ranges::merge(ranges.to_vec()),
+            &mut || stop.check(),
+            &|e| Error::io("can't read", &input.path, e),
+        )?;
+        Ok(OpenInput {
+            bytes: InputBytes::Memory(read),
+            ..self
+        })
+    }
+
     /// The batches of its row group `id.row_group`, decoded in batches of about
     /// `batch_bytes`. Refuses it if the row group's rows are not those planned.
     fn batches(
@@ -572,34 +983,90 @@ impl OpenInput {
         id: RowGroupId,
         batch_bytes: u64,
     ) -> Result<impl Iterator<Item = Result<RecordBatch>> + use<>> {
+        self.check_rows(inputs, id)?;
         let summary = inputs.row_group(id);
         let path = &inputs.files[self.index].path;
-        let rg = self.metadata.metadata().row_group(id.row_group);
-        if u64::try_from(rg.num_rows()).ok() != Some(summary.rows) {
-            return Err(changed(
-                &self.label,
-                format!(
-                    "row group {} has {} rows, not {}",
-                    id.row_group,
-                    rg.num_rows(),
-                    summary.rows
-                ),
-            ));
-        }
         let batch = rows_per_batch(summary.rows, summary.decoded_bytes(), batch_bytes);
         let what = format!("row group {} can't be decoded", id.row_group);
-        let reader = ParquetRecordBatchReaderBuilder::new_with_metadata(
-            self.file
-                .try_clone()
-                .map_err(|e| Error::io("can't open", path, e))?,
-            self.metadata.clone(),
-        )
-        .with_row_groups(vec![id.row_group])
-        .with_batch_size(batch)
-        .build()
+        fn build<R: ChunkReader + 'static>(
+            bytes: R,
+            metadata: ArrowReaderMetadata,
+            row_group: usize,
+            batch: usize,
+        ) -> parquet::errors::Result<ParquetRecordBatchReader> {
+            ParquetRecordBatchReaderBuilder::new_with_metadata(bytes, metadata)
+                .with_row_groups(vec![row_group])
+                .with_batch_size(batch)
+                .build()
+        }
+        let metadata = self.metadata.clone();
+        let reader = match &self.bytes {
+            InputBytes::File(file) => build(
+                file.try_clone()
+                    .map_err(|e| Error::io("can't open", path, e))?,
+                metadata,
+                id.row_group,
+                batch,
+            ),
+            InputBytes::Memory(read) => build(read.clone(), metadata, id.row_group, batch),
+        }
         .map_err(|e| read_error(&self.label, path, &what, e))?;
         let (label, path) = (self.label.clone(), path.clone());
         Ok(reader.map(move |b| b.map_err(|e| arrow_read_error(&label, &path, &what, e))))
+    }
+
+    /// The bloom filter of `column`, one of its chunks, if it has one.
+    fn bloom(&self, column: &ColumnChunkMetaData) -> parquet::errors::Result<Option<Sbbf>> {
+        match &self.bytes {
+            InputBytes::File(file) => Sbbf::read_from_column_chunk(column, file),
+            InputBytes::Memory(read) => Sbbf::read_from_column_chunk(column, read),
+        }
+    }
+}
+
+/// The most a bloom filter's header takes (four `i32` fields of at most 5 bytes each, as
+/// arrow-rs assumes when it reads one): a filter whose footer gives no length is read as this
+/// much and its bitset.
+const BLOOM_HEADER_MAX: u64 = 20;
+
+/// Where a decode run's inputs are read from.
+enum RunInputs {
+    /// Each input as the run reaches it, opened then, one at a time (a run staged alone).
+    Streaming(Option<OpenInput>),
+    /// Every input the run spans, in order, its bytes read into memory. Each is dropped as the
+    /// run moves to the next.
+    Loaded(VecDeque<OpenInput>),
+}
+
+impl RunInputs {
+    /// Input `i`, which the run's row groups reach in order.
+    fn get(&mut self, inputs: &Inputs, i: usize) -> Result<&OpenInput> {
+        match self {
+            RunInputs::Streaming(slot) => OpenInput::reuse(slot, inputs, i),
+            RunInputs::Loaded(loaded) => {
+                while loaded.front().is_some_and(|o| o.index != i) {
+                    loaded.pop_front();
+                }
+                Ok(loaded
+                    .front()
+                    .expect("every input a run spans is read, in order"))
+            }
+        }
+    }
+}
+
+/// The error for the bloom filter header of column `c` of row group `id` that can't be read.
+fn bloom_error(inputs: &Inputs, id: RowGroupId, c: usize, e: resize::BloomError) -> Error {
+    let input = &inputs.files[id.input];
+    match e {
+        resize::BloomError::Io(e) => Error::io("can't read", &input.path, e),
+        resize::BloomError::Corrupt(why) => Error::Refused(format!(
+            "input {} ({}), row group {}, column `{}`: {why}",
+            id.input,
+            input.path.display(),
+            id.row_group,
+            inputs.file_level.schema.column(c).path().string()
+        )),
     }
 }
 
@@ -706,16 +1173,8 @@ pub fn resize_setup(inputs: &Inputs, run: &DecodeRun, options: &Options) -> Resu
                 let Some(offset) = chunk.bloom_offset else {
                     continue;
                 };
-                let bytes = resize::bitset_bytes_at(file, offset, *len).map_err(|e| match e {
-                    resize::BloomError::Io(e) => Error::io("can't read", &input.path, e),
-                    resize::BloomError::Corrupt(why) => Error::Refused(format!(
-                        "input {} ({}), row group {}, column `{}`: {why}",
-                        id.input,
-                        input.path.display(),
-                        id.row_group,
-                        inputs.file_level.schema.column(c).path().string()
-                    )),
-                })?;
+                let bytes = resize::bitset_bytes_at(file, offset, *len)
+                    .map_err(|e| bloom_error(inputs, id, c, e))?;
                 bitsets[k][c] = Some(bytes);
             }
         }
@@ -761,7 +1220,8 @@ pub fn resize_setup(inputs: &Inputs, run: &DecodeRun, options: &Options) -> Resu
     })
 }
 
-/// Stages decode run `r` (`run`) into its staging file, and checks its values.
+/// Stages decode run `r` (`run`), read from `source`, into its staging file `out` (at
+/// `path`, created and tracked by the caller), and checks its values.
 #[allow(clippy::too_many_arguments)]
 fn stage_run(
     inputs: &Inputs,
@@ -771,16 +1231,15 @@ fn stage_run(
     options: &Options,
     staging_dir: &Path,
     budget: &RunBudget,
-    temps: &mut TempFiles,
+    mut source: RunInputs,
+    out: File,
+    path: PathBuf,
     stop: &Stop,
 ) -> Result<StagedRun> {
-    let first = run.row_groups[0].input;
-    let mut open = Some(OpenInput::open(inputs, first)?);
-    let label = open.as_ref().expect("opened").label.clone();
-    let arrow_schema = open.as_ref().expect("opened").metadata.schema().clone();
+    let first = source.get(inputs, run.row_groups[0].input)?;
+    let label = first.label.clone();
+    let arrow_schema = first.metadata.schema().clone();
 
-    let path = staging_path(staging_dir, r);
-    let out = temps.create(&path)?;
     let properties = std::sync::Arc::new(
         WriterProperties::builder()
             .set_writer_version(inputs.file_level.writer_version())
@@ -815,12 +1274,13 @@ fn stage_run(
         (DecodeKind::Recompress, _) => {
             for &id in &run.row_groups {
                 stop.check()?;
-                let input = OpenInput::reuse(&mut open, inputs, id.input)?;
+                let input = source.get(inputs, id.input)?;
                 let settings = recompress_settings(inputs, id, options)?;
                 writer.begin(&settings)?;
                 for batch in input.batches(inputs, id, budget.batch_bytes)? {
                     stop.check()?;
                     writer.write(&batch?)?;
+                    injected_failure(r, &path)?;
                 }
                 let rg = input.metadata.metadata().row_group(id.row_group);
                 let trims = settings
@@ -829,7 +1289,7 @@ fn stage_run(
                     .enumerate()
                     .map(|(c, s)| {
                         let bloom = if s.bloom_filter {
-                            match Sbbf::read_from_column_chunk(rg.column(c), &input.file) {
+                            match input.bloom(rg.column(c)) {
                                 Ok(Some(f)) => Bloom::Carry(f),
                                 Ok(None) => Bloom::None,
                                 Err(e) => {
@@ -872,16 +1332,17 @@ fn stage_run(
                 setup,
                 options,
                 &arrow_schema,
-                &mut open,
+                &mut source,
                 &mut writer,
                 &mut staged,
                 budget,
+                r,
                 stop,
             )?;
         }
         (DecodeKind::Resize { .. }, None) => unreachable!("a resize run is set up first"),
     }
-    drop(open);
+    drop(source);
     let units = staged.units;
     let (digest, bytes) = writer.finish()?;
 
@@ -924,10 +1385,11 @@ fn stage_resized(
     setup: &ResizeSetup,
     options: &Options,
     arrow_schema: &arrow_schema::SchemaRef,
-    open: &mut Option<OpenInput>,
+    source: &mut RunInputs,
     writer: &mut StagingWriter,
     staged: &mut Staging,
     budget: &RunBudget,
+    r: usize,
     stop: &Stop,
 ) -> Result<()> {
     let bounds = options
@@ -966,7 +1428,7 @@ fn stage_resized(
     };
     for (k, &id) in run.row_groups.iter().enumerate() {
         stop.check()?;
-        let input = OpenInput::reuse(open, inputs, id.input)?;
+        let input = source.get(inputs, id.input)?;
         let summary = inputs.row_group(id);
         let mut scale = Scale::new(summary.uncompressed_bytes, summary.plain_bytes());
         for batch in input.batches(inputs, id, budget.batch_bytes)? {
@@ -1028,6 +1490,7 @@ fn stage_resized(
             write_slice(writer, setup, &batch, start, n)?;
             add_rows(&mut group, k, (n - start) as u64);
             previous = column.map(|(_, col)| col.key(n - 1).into_owned());
+            injected_failure(r, staged.path)?;
         }
     }
     if !group.is_empty() {
@@ -1056,6 +1519,22 @@ fn stage_resized(
                 )));
             }
         }
+    }
+    Ok(())
+}
+
+/// The failure the test hooks `fail-run` and `panic-run` inject into decode run `r`, writing
+/// `path`.
+fn injected_failure(r: usize, path: &Path) -> Result<()> {
+    if crate::test_hooks::panic_run(r) {
+        panic!("decode run {r} panicked (test hook)");
+    }
+    if crate::test_hooks::fail_run(r) {
+        return Err(Error::io(
+            "can't write",
+            path,
+            std::io::Error::other(format!("decode run {r} failed (test hook)")),
+        ));
     }
     Ok(())
 }

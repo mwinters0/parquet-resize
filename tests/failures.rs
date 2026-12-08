@@ -17,22 +17,15 @@
 
 mod common;
 
-use std::io::{BufRead, BufReader};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Output, Stdio};
-use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
 
-use common::{Fixture, ascending, events, events_file, events_opt, leaf};
+use common::{BIN, Fixture, HOOKS, Running, ascending, events, events_file, events_opt, leaf};
 use parquet_resize::footers::read_inputs;
 use parquet_resize::options::SortRequest;
 
-const BIN: &str = env!("CARGO_BIN_EXE_parquet-resize");
-const HOOKS: &str = "PARQUET_RESIZE_TEST_HOOKS";
 const NAME: &str = "out{:02}.parquet";
-/// The longest a run in these tests may take.
-const DEADLINE: Duration = Duration::from_secs(60);
 
 fn sorted() -> common::FileBuilder {
     events_file().sorting(ascending(&[leaf::TS]))
@@ -264,86 +257,6 @@ fn an_existing_output_or_temp_name_exits_2() {
 
 // Signals: a real SIGINT or SIGTERM sent to the running binary.
 
-/// A running binary whose stderr is read line by line as it comes.
-struct Running {
-    child: Child,
-    lines: mpsc::Receiver<String>,
-    stderr: Vec<String>,
-}
-
-impl Running {
-    fn spawn(args: &[String], hooks: &str) -> Self {
-        let mut child = Command::new(BIN)
-            .args(args)
-            .env(HOOKS, hooks)
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("run parquet-resize");
-        let err = child.stderr.take().unwrap();
-        let (tx, lines) = mpsc::channel();
-        std::thread::spawn(move || {
-            for line in BufReader::new(err).lines() {
-                let Ok(line) = line else { break };
-                if tx.send(line).is_err() {
-                    break;
-                }
-            }
-        });
-        Running {
-            child,
-            lines,
-            stderr: Vec::new(),
-        }
-    }
-
-    /// Waits for a line of stderr containing `text`.
-    fn wait_for(&mut self, text: &str) {
-        let started = Instant::now();
-        while started.elapsed() < DEADLINE {
-            match self.lines.recv_timeout(Duration::from_millis(100)) {
-                Ok(line) => {
-                    let found = line.contains(text);
-                    self.stderr.push(line);
-                    if found {
-                        return;
-                    }
-                }
-                Err(mpsc::RecvTimeoutError::Timeout) => {}
-                Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let _ = self.child.kill();
-        panic!("no {text:?} on stderr: {:#?}", self.stderr);
-    }
-
-    fn signal(&self, name: &str) {
-        let status = Command::new("kill")
-            .args(["-s", name, &self.child.id().to_string()])
-            .status()
-            .expect("run kill");
-        assert!(status.success(), "kill -s {name} failed");
-    }
-
-    /// Waits for the process to exit, and returns its status and all of its stderr.
-    fn finish(mut self) -> (ExitStatus, String) {
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = self.child.try_wait().unwrap() {
-                break status;
-            }
-            if started.elapsed() > DEADLINE {
-                let _ = self.child.kill();
-                panic!("the run didn't exit: {:#?}", self.stderr);
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        // The reader thread ends with the pipe.
-        self.stderr.extend(self.lines.iter());
-        (status, self.stderr.join("\n"))
-    }
-}
-
 /// Stops a run with `signal` once it pauses at `stage`, and checks it exits `code` and leaves
 /// nothing behind. Returns what was in `out` and staging at the pause.
 fn stop_at(stage: &str, signal: &str, code: i32) -> (Vec<String>, Vec<String>) {
@@ -374,8 +287,12 @@ fn a_signal_in_pass_1_exits_130_or_143_and_leaves_nothing_behind() {
     for (signal, code) in [("INT", 130), ("TERM", 143)] {
         let (out, staging) = stop_at("pass1", signal, code);
         assert!(out.is_empty(), "{out:?}");
-        assert_eq!(staging.len(), 1, "the staging file exists: {staging:?}");
-        assert!(staging[0].ends_with(".staging.parquet"), "{staging:?}");
+        // The staging files of the runs in flight exist (two inputs, so up to two runs).
+        assert!((1..=2).contains(&staging.len()), "{staging:?}");
+        assert!(
+            staging.iter().all(|s| s.ends_with(".staging.parquet")),
+            "{staging:?}"
+        );
     }
 }
 

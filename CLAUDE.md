@@ -56,7 +56,8 @@ The modules in `src/` follow the stages, and `main.rs` is a thin CLI over `lib.r
    prints the manifest.
 3. **`normalize`** (pass 1, only when needed): re-encode row groups for a codec change, or
    resize them when `--row-group-target` is given, into staging files, several decode runs at
-   once. Column settings mirror
+   once: the calling thread reads each run's bytes into memory (`normalize::ranges`) and admits
+   it against the memory budget, and workers stage them. Column settings mirror
    the inputs, and the order-sensitive value hash is checked against the staging file.
    `normalize::resize` holds the cut rule (rows measured by their plain-encoded size, cut only
    where the first sort column strictly increases) and the bloom filter sizing.

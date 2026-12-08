@@ -130,19 +130,25 @@ When an item is settled, delete it here and leave the spec saying what is.
 
 ## Known gaps and untested paths
 
-- **Pass 1 keeps about one core busy** whatever `--threads` (findings, "Pass 1 keeps one core
-  busy"): one column (`msg`) holds nearly every byte, and columns are the only parallelism, so
-  a zstd(15) month takes 4–6× the pgdt coalesce's time (2026-10: 5,719 s against 1,110 s). Ways
-  out, each to be weighed against memory: encode several row groups (or decode runs) at once,
-  as pgdt's 8 row-group writers do; overlap decoding with encoding; or compress a column's
-  pages in parallel. Production's speed on its HDD node is unmeasured either way.
+- **Pass 1's parallelism is across decode runs**, up to `--threads` at once (spec "Memory and
+  threads", "Threads"), since one column (`msg`) holds nearly every byte and columns alone kept
+  about one core busy (findings, "Pass 1 keeps one core busy": a zstd(15) month took 4–6× the
+  pgdt coalesce's time, 2026-10: 5,719 s against 1,110 s). The speed-up is unmeasured. A plan
+  with few decode runs still gets little: a codec change is one run per input, but a resize
+  run can span many inputs, and a run is never split. Overlapping decoding with encoding, or
+  compressing a column's pages in parallel, would help those. Production's speed on its HDD
+  node is unmeasured either way.
+- **A carried bloom filter without a length in its footer** is read into memory as its bitset
+  plus 20 bytes for its header (the most arrow-rs reads for one), after reading its header
+  from the input. arrow-rs always writes the length, so no test reaches that path.
 - **The association tables need resizing** to match the pgdt coalesce: re-encoding keeps the
   30 daily row groups of `users_messages`, 26.7 MiB where pgdt's one row group is 7.2 MiB;
   `--row-group-target 128MiB` gives 7.2 MiB (findings). The pipeline should pass it (the v1
   contract's row-group size), at least for those tables.
-- **`peak RSS` in the progress lines** includes what the allocator still holds from the run
-  before (the high-water mark is reset to the current RSS as each run starts), so it is an upper
-  bound on a run's own memory, and the pass 2 figure after re-encoding is mostly pass 1's.
+- **`peak RSS` in the progress lines** is the process's high-water mark since pass 1 began
+  (reset to the current RSS then), so with several runs in flight it is their peak together
+  plus what the allocator still holds, not one run's; and the pass 2 figure after re-encoding
+  is mostly pass 1's.
 - **Kept files are never hard-linked across mounts**: `link(2)` fails with `EXDEV` between two
   mount points even of one filesystem, so a container that mounts its inputs read-only apart
   from `--out-dir` (as `bin/contained` does) reflinks kept files, or byte-copies them where the

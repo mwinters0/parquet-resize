@@ -8,13 +8,16 @@
 //! `ARROW:schema` matters), a list and a struct; [`events_nulls`] the same with nulls in the
 //! nullable columns but the timestamp. [`Fixture`] owns a temporary directory to put
 //! files in. [`tamper`] edits a written file's bytes for the cases no writer produces.
+//! [`Running`] runs the built binary, with its test hooks, and reads its stderr as it comes.
 
 #![allow(dead_code)]
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, mpsc};
+use std::time::{Duration, Instant};
 
 use arrow_array::builder::{ListBuilder, StringBuilder};
 use arrow_array::{
@@ -29,6 +32,93 @@ use parquet::file::metadata::{KeyValue, SortingColumn};
 use parquet::file::properties::{EnabledStatistics, WriterProperties, WriterVersion};
 use parquet::schema::types::ColumnPath;
 use tempfile::TempDir;
+
+/// The built binary.
+pub const BIN: &str = env!("CARGO_BIN_EXE_parquet-resize");
+/// The variable the binary's test hooks are read from (`src/test_hooks.rs`).
+pub const HOOKS: &str = "PARQUET_RESIZE_TEST_HOOKS";
+/// The longest a run of the binary in the tests may take.
+pub const DEADLINE: Duration = Duration::from_secs(60);
+
+/// A running binary whose stderr is read line by line as it comes.
+pub struct Running {
+    child: Child,
+    lines: mpsc::Receiver<String>,
+    stderr: Vec<String>,
+}
+
+impl Running {
+    pub fn spawn(args: &[String], hooks: &str) -> Self {
+        let mut child = Command::new(BIN)
+            .args(args)
+            .env(HOOKS, hooks)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run parquet-resize");
+        let err = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Running {
+            child,
+            lines,
+            stderr: Vec::new(),
+        }
+    }
+
+    /// Waits for a line of stderr containing `text`.
+    pub fn wait_for(&mut self, text: &str) {
+        let started = Instant::now();
+        while started.elapsed() < DEADLINE {
+            match self.lines.recv_timeout(Duration::from_millis(100)) {
+                Ok(line) => {
+                    let found = line.contains(text);
+                    self.stderr.push(line);
+                    if found {
+                        return;
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        let _ = self.child.kill();
+        panic!("no {text:?} on stderr: {:#?}", self.stderr);
+    }
+
+    pub fn signal(&self, name: &str) {
+        let status = Command::new("kill")
+            .args(["-s", name, &self.child.id().to_string()])
+            .status()
+            .expect("run kill");
+        assert!(status.success(), "kill -s {name} failed");
+    }
+
+    /// Waits for the process to exit, and returns its status and all of its stderr.
+    pub fn finish(mut self) -> (ExitStatus, String) {
+        let started = Instant::now();
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if started.elapsed() > DEADLINE {
+                let _ = self.child.kill();
+                panic!("the run didn't exit: {:#?}", self.stderr);
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        // The reader thread ends with the pipe.
+        self.stderr.extend(self.lines.iter());
+        (status, self.stderr.join("\n"))
+    }
+}
 
 /// A temporary directory for a test's files.
 pub struct Fixture {

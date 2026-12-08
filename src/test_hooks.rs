@@ -8,10 +8,10 @@
 //!
 //! The hooks are read once from `PARQUET_RESIZE_TEST_HOOKS`, a comma-separated list of:
 //! - `pause=STAGE`: at `STAGE`, print `parquet-resize: test hook: paused at STAGE` to stderr,
-//!   then wait until a stop is requested (a signal), the `resume` file exists, or a minute has
-//!   passed. Stages: `read`, once the inputs' footers are read (`plan` and `write`); `pass1`,
-//!   after each batch is encoded into a staging file; `pass2`, after each output is written
-//!   and verified.
+//!   then wait until a stop is requested (a signal, or in pass 1 another run's failure), the
+//!   `resume` file exists, or a minute has passed. Stages: `read`, once the inputs' footers
+//!   are read (`plan` and `write`); `pass1`, after each batch is encoded into a staging file
+//!   (by every decode run in flight); `pass2`, after each output is written and verified.
 //! - `resume=PATH`: the file whose existence ends a pause.
 //! - `hold`: a stop doesn't end a pause; the hook prints `parquet-resize: test hook: stop
 //!   requested, holding` and goes on waiting, so a second signal can be sent.
@@ -19,6 +19,12 @@
 //!   without it.
 //! - `fault=sorting-columns`: staging files declare no `sorting_columns`.
 //! - `fault=cut-in-ties`: resizing may cut between rows that tie on the first sort column.
+//! - `fail-run=N`: decode run `N` (0-based) fails with an I/O error on its staging file right
+//!   after its first batch is encoded (and after the `pass1` pause there). May be given more
+//!   than once.
+//! - `panic-run=N`: decode run `N` panics there instead.
+//! - `in-flight`: once pass 1 ends, however it ends, print `parquet-resize: test hook: at
+//!   most K decode run(s) in flight`.
 
 use crate::signals::Stop;
 
@@ -44,6 +50,9 @@ mod imp {
         no_hardlink: bool,
         no_reflink: bool,
         faults: Vec<String>,
+        fail_runs: Vec<usize>,
+        panic_runs: Vec<usize>,
+        in_flight: bool,
     }
 
     fn hooks() -> &'static Hooks {
@@ -58,6 +67,15 @@ mod imp {
                     Some(("pause", stage)) => hooks.pause = Some(stage.to_owned()),
                     Some(("resume", path)) => hooks.resume = Some(PathBuf::from(path)),
                     Some(("fault", fault)) => hooks.faults.push(fault.to_owned()),
+                    Some(("fail-run", run)) => hooks.fail_runs.push(
+                        run.parse()
+                            .unwrap_or_else(|_| panic!("{VARIABLE}: bad run in `{item}`")),
+                    ),
+                    Some(("panic-run", run)) => hooks.panic_runs.push(
+                        run.parse()
+                            .unwrap_or_else(|_| panic!("{VARIABLE}: bad run in `{item}`")),
+                    ),
+                    None if item == "in-flight" => hooks.in_flight = true,
                     None if item == "hold" => hooks.hold = true,
                     None if item == "no-hardlink" => hooks.no_hardlink = true,
                     None if item == "no-reflink" => hooks.no_reflink = true,
@@ -74,14 +92,14 @@ mod imp {
             return;
         }
         let resumed = || hooks.resume.as_ref().is_some_and(|p| p.exists());
-        if resumed() || (stop.requested().is_some() && !hooks.hold) {
+        if resumed() || (stop.stopping() && !hooks.hold) {
             return;
         }
         eprintln!("parquet-resize: test hook: paused at {stage}");
         let started = Instant::now();
         let mut said_held = false;
         while !resumed() && started.elapsed() < PAUSE {
-            if stop.requested().is_some() {
+            if stop.stopping() {
                 if !hooks.hold {
                     return;
                 }
@@ -104,6 +122,20 @@ mod imp {
 
     pub fn fault(name: &str) -> bool {
         hooks().faults.iter().any(|f| f == name)
+    }
+
+    pub fn fail_run(run: usize) -> bool {
+        hooks().fail_runs.contains(&run)
+    }
+
+    pub fn panic_run(run: usize) -> bool {
+        hooks().panic_runs.contains(&run)
+    }
+
+    pub fn in_flight(most: usize) {
+        if hooks().in_flight {
+            eprintln!("parquet-resize: test hook: at most {most} decode run(s) in flight");
+        }
     }
 }
 
@@ -128,6 +160,19 @@ mod imp {
     pub fn fault(_name: &str) -> bool {
         false
     }
+
+    #[inline(always)]
+    pub fn fail_run(_run: usize) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn panic_run(_run: usize) -> bool {
+        false
+    }
+
+    #[inline(always)]
+    pub fn in_flight(_most: usize) {}
 }
 
 /// Pauses at `stage` if the hooks ask for it (see the module's documentation).
@@ -152,4 +197,22 @@ pub(crate) fn no_reflink() -> bool {
 #[inline(always)]
 pub(crate) fn fault(name: &str) -> bool {
     imp::fault(name)
+}
+
+/// Whether decode run `run` is to fail after its first batch.
+#[inline(always)]
+pub(crate) fn fail_run(run: usize) -> bool {
+    imp::fail_run(run)
+}
+
+/// Reports the most decode runs pass 1 had in flight at once, if the hooks ask for it.
+#[inline(always)]
+pub(crate) fn in_flight(most: usize) {
+    imp::in_flight(most)
+}
+
+/// Whether decode run `run` is to panic after its first batch.
+#[inline(always)]
+pub(crate) fn panic_run(run: usize) -> bool {
+    imp::panic_run(run)
 }

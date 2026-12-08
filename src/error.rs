@@ -33,6 +33,12 @@ pub enum Error {
     /// The run was stopped by a signal (exit 128 + the signal's number).
     #[error("interrupted by {0}")]
     Interrupted(Signal),
+
+    /// This part of the work stopped because another, done at the same time, failed
+    /// ([`crate::signals::Stop::abort`]). Never what a run reports: the failure that caused it
+    /// is. Exit 1 if it ever were.
+    #[error("stopped because other work failed")]
+    Aborted,
 }
 
 /// The signals that stop a run.
@@ -63,6 +69,7 @@ impl Error {
             Error::Io { .. } => 5,
             Error::Interrupted(Signal::Interrupt) => 130,
             Error::Interrupted(Signal::Terminate) => 143,
+            Error::Aborted => 1,
         }
     }
 

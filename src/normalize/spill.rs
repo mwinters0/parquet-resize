@@ -9,7 +9,8 @@
 //! that, a named one removed as soon as it is open, so nothing is left behind however the run
 //! ends. At the row-group flush the writer takes the pages back in order, one at a time.
 //!
-//! Every `put` checks the stop flag, so a signal stops an encoder within one page.
+//! Every `put` checks the stop flag, so a signal, or another decode run's failure, stops an
+//! encoder within one page.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -97,8 +98,8 @@ impl SpillStore {
 
 impl PageStore for SpillStore {
     fn put(&mut self, value: Bytes) -> Result<PageKey> {
-        if self.stop.requested().is_some() {
-            return Err(external(io::Error::other("stopped by a signal")));
+        if self.stop.stopping() {
+            return Err(external(io::Error::other("stopped")));
         }
         let at = self.spilled + self.pending.len() as u64;
         if self.pending.len() + value.len() > SPILL_BUFFER {

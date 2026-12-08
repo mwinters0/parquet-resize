@@ -1,12 +1,13 @@
 //! `write`, end to end (`docs/spec.md`, "Writing", "Verifying" and "Memory and threads" on free
-//! space): the checks before anything is written, pass 1 (re-encoding into staging), the plan
-//! again over the exact staged row groups, then each output in order (a kept file placed, or a
+//! space): the checks before anything is written, pass 1 (re-encoding into staging, several
+//! decode runs at once: [`normalize::normalize`]), the plan again over the exact staged row
+//! groups, then pass 2 on this thread alone: each output in order (a kept file placed, or a
 //! rewritten one assembled), each verified as soon as it is written, the order across outputs,
 //! and the rename into place, all or nothing.
 //!
-//! Every file the run creates is tracked by a [`TempFiles`], so an error or a stop removes them
-//! all, and nothing has a final name until every output is verified. A staging file is removed
-//! as soon as pass 2 has copied its last row group.
+//! Every file the run creates is tracked by a [`TempFiles`], so an error, a stop or a panic
+//! removes them all, and nothing has a final name until every output is verified. A staging
+//! file is removed as soon as pass 2 has copied its last row group.
 
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
