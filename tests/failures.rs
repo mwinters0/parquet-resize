@@ -442,7 +442,8 @@ fn kept_files_fall_back_to_a_reflink_then_a_byte_copy() {
         ("no-hardlink", if reflinks { "reflink" } else { "copy" }),
         ("no-hardlink,no-reflink", "copy"),
     ] {
-        let out = dir.path().join(format!("out-{how}"));
+        // Named for the hooks: without reflinks, both runs are copies.
+        let out = dir.path().join(format!("out-{}", hooks.replace(',', "-")));
         std::fs::create_dir(&out).unwrap();
         let run = Command::new(BIN)
             .args(["write", "--out-dir", out.to_str().unwrap(), "--name", NAME])
