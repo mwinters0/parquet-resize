@@ -578,7 +578,7 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   (`findings.md`).
 - **Threads.** Pass 1 stages up to `W` decode runs at once, `W` being `--threads` or the CPU
   quota, each on a worker thread of its own. One column can hold nearly all of a row's bytes
-  (`findings.md`, "Pass 1 keeps one core busy"), so columns alone leave the other cores idle;
+  (`findings.md`, "Pass 1 in parallel"), so columns alone leave the other cores idle;
   runs are what pgdt's parallel row-group writers parallelize too. The reader thread (see
   "Re-encoding") admits runs in data order, each in two steps, since a run's exact pages, which
   plan its memory (below), are known only once its bytes are read:

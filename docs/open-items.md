@@ -112,9 +112,11 @@ When an item is settled, delete it here and leave the spec saying what is.
 
 ### Memory and determinism
 - **Budget** = min(limit − 384 MiB, 80 % × limit − 256 MiB), pgdt's constants. At 8 GiB it
-  never bound on the acceptance months (every run got the full batch and 8 threads; the largest
-  peak RSS was 3.33 GB of the 6.15 GiB budget; findings, "Memory: what pass 1 holds"), so the
-  reserve and margin are untested against this tool's own overheads under a tight limit.
+  bounds how many runs are in flight at once, but never cut a batch on the acceptance months
+  (every run got the full batch and 8 threads). With runs at once the largest peak RSS was
+  5,576 MiB of the 6,297 MiB budget (2025-05; findings, "Memory: what pass 1 holds"), so the
+  reserve and margin now carry the allocator's retained memory across runs too; they are
+  untested under a tight limit.
 - **The codec term bounds each column's largest page from arrow-rs's limits and the row
   group's values** (spec "Memory and threads"; findings, "How large a page arrow-rs
   compresses"). It is sound for what arrow-rs bounds, but arrow-rs doesn't bound everything: a
@@ -151,13 +153,15 @@ When an item is settled, delete it here and leave the spec saying what is.
 ## Known gaps and untested paths
 
 - **Pass 1's parallelism is across decode runs**, up to `--threads` at once (spec "Memory and
-  threads", "Threads"), since one column (`msg`) holds nearly every byte and columns alone kept
-  about one core busy (findings, "Pass 1 keeps one core busy": a zstd(15) month took 4–6× the
-  pgdt coalesce's time, 2026-10: 5,719 s against 1,110 s). The speed-up is unmeasured. A plan
-  with few decode runs still gets little: a codec change is one run per input, but a resize
-  run can span many inputs, and a run is never split. Overlapping decoding with encoding, or
-  compressing a column's pages in parallel, would help those. Production's speed on its HDD
-  node is unmeasured either way.
+  threads", "Threads"). On the acceptance months it keeps 6–8 of 8 cores busy and runs at
+  1.1–1.3× the pgdt coalesce's time (2026-10: 1,268 s against 1,110 s; findings, "Pass 1 in
+  parallel"), but CPU per month rose 1.4–1.7× over one run at a time. Not yet separated: the
+  threads (up to `--threads` runs × up to `--threads` column threads each, under the quota)
+  against cache contention between eight zstd(15) contexts. Capping the threads across runs
+  (bytes don't depend on T) is the cheap experiment. A plan with few decode runs still gets
+  little: a codec change is one run per input, but a resize run can span many inputs, and a
+  run is never split. A giant value is compressed on one thread (2025-05: 295 s for its day
+  of 278 MB values beside other runs). Production's speed on its HDD node is unmeasured.
 - **A carried bloom filter without a length in its footer** is read into memory as its bitset
   plus 20 bytes for its header (the most arrow-rs reads for one), after reading its header
   from the input. arrow-rs always writes the length, so no test reaches that path.
