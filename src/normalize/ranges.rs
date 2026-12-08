@@ -106,7 +106,7 @@ pub fn merge(mut ranges: Vec<Range<u64>>) -> Vec<Range<u64>> {
 const READ_PIECE: usize = 16 << 20;
 
 /// Reads `ranges` (in offset order, not overlapping: [`merge`]) of `file`, of `len` bytes,
-/// into memory, calling `check` before each piece of at most [`READ_PIECE`] bytes.
+/// into memory, calling `check` before each piece of at most `READ_PIECE` bytes.
 pub fn read(
     file: &File,
     len: u64,
