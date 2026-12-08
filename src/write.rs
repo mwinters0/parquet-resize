@@ -115,6 +115,8 @@ pub fn write(
         stop,
         &mut |s| progress(&Event::Staged(s.clone())),
     )?;
+    // From here the peak RSS is pass 2's, which the caller reports.
+    crate::limits::reset_peak_rss();
     let replanned;
     let (plan, names) = if staged.is_empty() {
         (plan, names)

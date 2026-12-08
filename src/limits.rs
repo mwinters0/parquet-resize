@@ -488,5 +488,29 @@ fn read_limit_file(path: &Path) -> Option<u64> {
     (value < NO_LIMIT_AT_OR_ABOVE).then_some(value)
 }
 
+/// The most memory this process has held resident since it started, or since the last
+/// [`reset_peak_rss`]: `VmHWM` in `/proc/self/status`, in bytes. `None` where it can't be read.
+///
+/// What pass 1 reports beside the memory it planned for each decode run (`docs/spec.md`,
+/// "Memory and threads"), so the plan can be checked against what the process really held.
+pub fn peak_rss() -> Option<u64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|l| l.starts_with("VmHWM:"))?;
+    let kib: u64 = line
+        .trim_start_matches("VmHWM:")
+        .trim()
+        .trim_end_matches("kB")
+        .trim()
+        .parse()
+        .ok()?;
+    kib.checked_mul(1024)
+}
+
+/// Resets [`peak_rss`] to what the process holds now, by writing `5` to `/proc/self/clear_refs`
+/// (Linux ≥ 4.0). Returns whether it could.
+pub fn reset_peak_rss() -> bool {
+    std::fs::write("/proc/self/clear_refs", "5").is_ok()
+}
+
 #[cfg(test)]
 mod tests;

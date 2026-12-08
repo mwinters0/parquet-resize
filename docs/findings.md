@@ -392,3 +392,219 @@ acceptance months (spec, "Testing"), written by DataFusion, have both on every c
 values included (checked 2026-12-07 with pyarrow's `has_column_index` and `has_offset_index`).
 Re-check: write a column of 8 KB strings with pyarrow and read `has_column_index` from its
 metadata.
+
+## Acceptance runs on real data
+
+Run on 2026-12-07 with `mise run acceptance` (`acceptance/run.py`): the release binary from
+`mise run release-build`, each run through `bin/contained` (8 GiB, 8 CPUs) on the development
+machine (24 cores, SSD, btrfs), reading a reflink copy of the pipeline's daily export
+read-only, with outputs and staging on btrfs under `target/`. Every run is `write --file-target
+150MiB --compression zstd(15)` (so `--file-min`/`--file-max` are 75/300 MiB) unless the table
+says otherwise. Every run exited 0, passed the tool's own verification, and passed every check
+of the script: the manifest against the files; the pipeline's checks (columns, rows, no NULL
+or missing statistic in a sort key, rows never descending across files, each file's first key
+after the previous file's); an equal row-multiset hash of inputs and outputs (DuckDB, reading
+every value); pyarrow (`string_view` columns, `sorting_columns` on every row group, a column
+and an offset index on every chunk); and pgdt's `EXPLAIN` with no `SortExec`. No run warned.
+
+| Run | In: files, MiB | Out: files, MiB (bytes) | Out min / median / max MiB | Row groups, largest uncompressed | Wall | CPU | Anon max | Peak RSS |
+|---|---|---|---|---|---|---|---|---|
+| `messages` 2014-06 | 30, 251.8 | 2, 244.7 (256,638,151) | 121.8 / 122.4 / 123.0 | 44, 23 MB | 15.1 s | 29.6 s | 0.39 GiB | 404 MiB |
+| `users_messages` 2026-09 | 30, 27.5 | 1, 26.7 (28,019,500) | 26.7 | 30, 2.2 MB | 1.3 s | 1.8 s | 0.19 GiB | 206 MiB |
+| `users_messages` 2026-09, `--row-group-target 128MiB` | 30, 27.5 | 1, 7.2 (7,563,109) | 7.2 | 1, 20.8 MB | 1.8 s | 2.5 s | 0.19 GiB | 205 MiB |
+| `messages` 2022-07 | 35, 569.9 | 3, 472.1 (495,027,712) | 154.9 / 157.5 / 159.7 | 186, 524 MB | 482 s | | 2.38 GiB | 2,437 MiB |
+| `messages` 2022-09 | 39, 611.4 | 3, 510.0 (534,746,961) | 168.0 / 168.4 / 173.6 | 202, 221 MB | 502 s | 527 s | 0.60 GiB | 621 MiB |
+| `messages` 2025-05 | 50, 1,583.5 | 8, 1,318.6 (1,382,669,206) | 154.4 / 163.4 / 174.3 | 278, 855 MB | 1,660 s | 1,692 s | 3.25 GiB | 3,333 MiB |
+| `messages` 2026-10 | 124, 4,884.7 | 27, 4,137.3 (4,338,272,848) | 138.9 / 152.8 / 171.4 | 945, 719 MB | 5,719 s | 5,787 s | 1.38 GiB | 1,560 MiB |
+| `messages` 2026-10, `--row-group-target 128MiB` | 124, 4,884.7 | 27, 4,143.0 (4,344,292,484) | 138.9 / 152.8 / 171.4 | 951, 261 MB | 5,729 s | 5,799 s | 1.55 GiB | 1,624 MiB |
+| `messages` 2022-07, rerun over the coalesced month, `--recompress mismatch` | 3, 472.4 | 3 kept, 472.4 | 154.4 / 157.9 / 160.1 | | 0.01 s | 0.02 s | 0.00 GiB | 19 MB |
+| `messages` 2026-10, rerun over the coalesced month, `--recompress mismatch` | 27, 4,137.2 | 27 kept, 4,137.2 | 145.8 / 153.7 / 161.8 | | 0.06 s | 0.04 s | 0.00 GiB | 21 MB |
+| `messages` 2022-07, copy only (no `--compression`) | 35, 569.9 | 4, 569.9 | 133.0 / 145.2 / 146.5 | 186, 524 MB | 0.5 s | 0.4 s | 0.00 GiB | 29 MB |
+| `messages` 2026-10, copy only (no `--compression`) | 124, 4,884.7 | 32, 4,884.6 | 137.6 / 153.8 / 171.7 | 945, 719 MB | 5.8 s | 4.5 s | 0.02 GiB | 29 MB |
+
+- **Wall**, **anon max** (sampled each second) and **CPU** (the container's `cpu.stat`
+  `usage_usec`; for 2014-06 and `users_messages` from a repeat with the final binary, which
+  wrote the same bytes) are `bin/contained`'s. **Peak RSS** is the
+  largest of the run's `peak RSS` figures on stderr (the process's `VmHWM`). `memory.peak`,
+  page cache included, is in the run summaries; it says nothing about the tool.
+- Row groups are those of the outputs, from their footers (`parquet_metadata`): without
+  `--row-group-target`, the daily files' own, re-encoded one to one.
+- The two 2026-10 runs from daily files ran at the same time, each in its own container (each
+  keeps one of the machine's 24 cores busy); every other run ran alone.
+- The reruns read a reflink copy (`cp --reflink=auto`) of the pipeline's coalesced month made
+  in the run's directory, and kept every file: each was in range and zstd. They were placed by
+  **reflink**, not hard link, though inputs and outputs share one btrfs filesystem: inside the
+  container the inputs are a read-only bind mount of their own, and `link(2)` fails with
+  `EXDEV` across mount points even on one filesystem. A pod that mounts its inputs apart from
+  `--out-dir` therefore never hard-links, and byte-copies kept files where the filesystem has
+  no reflinks (ext4).
+- The copy-only runs re-encode nothing: every row group is byte-copied, so outputs keep the
+  daily files' zstd(3). They measure pass 2 alone: about 850 MB/s from a warm page cache, with
+  the process's whole resident set at 29 MB while chunks holding 450 MB values stream through.
+
+**Against the pgdt coalesce**: the pipeline's `pgdt sql` `COPY` per output file, zstd(15), 8
+parallel row-group writers with 64 buffered batches, through the same kind of wrapper on the
+same machine. Figures from the pipeline's `runs/test-dense2.log` where it has the month (its
+current batch rule), else `runs/test-dense.log`, and `runs/backfill.log` for `users_messages`;
+its `docs/monthly-coalesce.md` (findings 11 and 12) tabulates the same sessions. pgdt's CPU
+time was not recorded.
+
+| Month | pgdt: files, MiB | pgdt: largest file | pgdt: session | pgdt: anon | parquet-resize: files, MiB | wall | anon |
+|---|---|---|---|---|---|---|---|
+| `messages` 2014-06 | 1, 244.1 | 244.1 MiB | 4 s | 1.23 GiB | 2, 244.7 | 15 s | 0.39 GiB |
+| `users_messages` 2026-09 | 1, 7.2 | 7.2 MiB | 2 s | 0.23 GiB | 1, 26.7 (7.2 resized) | 1.3 s | 0.19 GiB |
+| `messages` 2022-07 | 7, 472.1 | 157.8 MiB | 83 s | 3.39 GiB | 3, 472.1 | 482 s | 2.38 GiB |
+| `messages` 2022-09 | 5, 509.9 | 171.0 MiB | 84 s | 3.45 GiB | 3, 510.0 | 502 s | 0.60 GiB |
+| `messages` 2025-05 | 10, 1,326.9 | 165.7 MiB | 382 s | 3.51 GiB | 8, 1,318.6 | 1,660 s | 3.25 GiB |
+| `messages` 2026-10 | 31, 4,139.1 | 161.0 MiB | 1,110 s | 3.56 GiB | 27, 4,137.3 | 5,719 s | 1.38 GiB |
+
+- **Sizes** agree within 0.6%: both re-encode at zstd(15), and both keep the daily files' row
+  groups (pgdt's plan cuts at their boundaries).
+- **No small files.** pgdt cuts dense stretches into files of their own: 2022-07's dense day
+  became files of 0.8–6.9 MiB. Every `messages` output here is within the v1 contract's
+  120–225 MiB, and `messages` months come out in fewer files.
+- **Memory doesn't follow row-group size.** 2022-09's dense hour, which OOM-killed the
+  pipeline's first backfill, peaked at 0.60 GiB anon here against pgdt's 3.45 GiB. The peak
+  follows the largest page instead (next section): 3.25 GiB anon for 2025-05's 278 MB values.
+- **Time is 4–6× pgdt's** for `messages` (2014-06 3.8×, 2025-05 4.3×, 2026-10 5.2×, 2022-07
+  5.8×, 2022-09 6.0×; "Pass 1 keeps one core busy").
+- **`users_messages`** keeps its 30 daily row groups when re-encoded one to one, and 30 small
+  row groups compress far worse than one: 26.7 MiB against pgdt's 7.2 MiB. With
+  `--row-group-target 128MiB` the month becomes one row group and 7.2 MiB, as pgdt's.
+
+Re-check: `mise run acceptance -- --daily <daily copy> --coalesced <v1 tree> --scratch <dir>`
+(paths in `CLAUDE.local.md`), with `--month`, `--rerun`, `--compression none` and `--extra`
+as in the table; the pipeline's figures are its `runs/*.log` lines `coalesced … rows into …`.
+
+## Pass 1 keeps one core busy
+
+CPU-seconds over wall time were 1.01–1.05 in every `messages` month but 2014-06 (2022-09:
+527 s of CPU in 502 s; 2025-05: 1,692 in 1,660 s; 2026-10: 5,787 in 5,719 s), with 8 encoder
+threads available; sampling `/proc/<pid>/stat` 10 s apart mid-run gave the same 1.0–1.05
+cores.
+2014-06 kept two cores busy (29.6 s in 14.8 s): there two columns are large, `signature`
+(base64 of random bytes, most of the month's bytes; the pipeline's `docs/monthly-coalesce.md`,
+finding 11) and `msg`.
+Decoding is serial, and columns are encoded in parallel only within a batch. One column, `msg`,
+holds nearly all of a row's bytes, so its zstd(15) compression is the run's critical path: the
+other columns' tasks finish at once and their threads wait. That is the speed of pgdt's serial
+writer (2025-05: 1,129 s with pgdt's default writer, 1,660 s here; the pipeline's
+`docs/monthly-coalesce.md`, finding 7), and 4–6× its coalesce with 8 row-group writers. A giant
+value costs the same either way: 2025-05's day of 278 MB values took 166 s here and 171 s in
+pgdt, one thread compressing one value. Re-check: the `CPU` column of the acceptance summary,
+or `awk '{print $14+$15}' /proc/<pid>/stat` twice, 10 s apart, against the clock ticks.
+
+## Memory: what pass 1 holds against what it plans
+
+Each `staged run` line gives the memory planned for the decode run (`5P + n·H + B + 2S +
+T·2 MiB`, spec "Memory and threads") and the process's peak RSS while it ran (`VmHWM`, reset
+as the run starts, so it also counts what the allocator still held from the run before). With
+14 leaf columns at zstd(15), `n·H` is 984 MiB. Under the 8 GiB limit (budget 6,603,512,144
+bytes, 6.15 GiB) every run got the full 64 MiB batch and 8 threads: the budget never bound.
+
+| Month | Runs | Largest page bound `P` | Planned for that run | Its peak RSS | Largest peak RSS (its planned) |
+|---|---|---|---|---|---|
+| `messages` 2014-06 | 30 | 10 MiB | 1,180 MiB | 379 MiB | 404 MiB (1,178) |
+| `users_messages` 2026-09 | 30 | 1 MiB | 361 MiB | 206 MiB | 206 MiB (359) |
+| `messages` 2022-07 | 35 | 496 MiB | 3,609 MiB | 2,105 MiB | 2,437 MiB (3,391) |
+| `messages` 2022-09 | 39 | 155 MiB | 1,901 MiB | 621 MiB | 621 MiB (1,901) |
+| `messages` 2025-05 | 50 | 815 MiB | 5,202 MiB | 3,333 MiB | 3,333 MiB (5,202) |
+| `messages` 2026-10 | 124 | 684 MiB (a chunk's size) | 4,548 MiB | 1,560 MiB | 1,560 MiB (4,548) |
+
+- **The total.** Peak RSS stayed below the planned figure in every run but one, and that one
+  (2025-05, the run after the 278 MB values: 2,272 MiB against 1,983 planned) started with the
+  memory the allocator still held from the run before. The giant-value runs came closest, at
+  64–72%. The largest peak, 3.33 GB, is half the budget and 39% of the limit; the container's
+  anon maximum agrees (3.25 GiB).
+- **`5P` for the largest page holds.** Where `P` dominates: 2022-07's 450 MB value (`P` 453
+  MiB, planned 3,391 MiB) peaked at 2,437 MiB, and 2025-05's 278 MB values (`P` 815 MiB,
+  planned 5,202 MiB) at 3,333 MiB, both well under `5P` + `n·H` + batches. Above everything
+  else the process held, each peak is about 3–4 × `P`; at 8 GiB every `P` here is a chunk's
+  size, so an upper bound on the real page.
+- **`n·H` errs high.** Runs whose pages are all small (2014-06, `P` ≤ 10 MiB) peaked at
+  380–404 MiB for the whole process, 2 × 64 MiB of batch included, against 984 MiB planned for
+  codec state alone: a column writer's zstd context averaged under 20 MiB, not 68. zstd sizes a
+  context to its source when the size is known, as it is for a page:
+  `ZSTD_adjustCParams_internal` (`lib/compress/zstd_compress.c` in
+  `zstd-sys-2.2.0+zstd.1.6.0`) shrinks `windowLog` to the
+  source's, `hashLog` to `windowLog + 1`, and for `btlazy2` (level 15) `chainLog` to
+  `windowLog + 1`. A 1 MiB page therefore gets 2^20 + 4·2^21 + 4·2^21 bytes, 17 MiB, and only
+  pages over 2 MiB get level 15's full 68 MiB. The formula is kept: it errs high, which under
+  8 GiB costs nothing (the batch and threads are at their maximum anyway); a small limit would
+  get smaller batches or fewer threads than it could afford.
+- **The bloom term** was zero in every run: neither the daily files nor the coalesced months
+  have bloom filters. It is unmeasured.
+- **Pass 2** holds a fixed buffer: 29 MB resident for the whole process in the copy-only runs.
+  After a re-encoding pass 1, its `pass 2 peak RSS` (300–590 MB) is what the allocator still
+  held from pass 1.
+
+Re-check: the `staged run` lines in each run's `stderr` under `--scratch`; `P` is `(planned −
+n·H − 2S − T·2 MiB) / 5` with the line's batch `S` and threads `T`.
+
+## Resizing on real data
+
+`messages` 2026-10 with `--row-group-target 128MiB` (bounds 32–256 MiB; the acceptance table
+above): of 945 daily row groups, 32 were under the minimum and 6 over the maximum. Resizing
+formed six resize runs and wrote 951 row groups, none over the maximum and 24 under the
+minimum; 680 lie within 96–160 MiB (662 without resizing). The 24 left are row groups alone
+between neighbours within the bounds: a run of one that would become one is not resized (spec
+"Re-encoding"). Each run's line gives its aim (`U / n`) and the `total_byte_size` the writer
+gave its row groups:
+
+| Run | Aim | Written | |
+|---|---|---|---|
+| 10 (2026-10-03, rows to 3.3 MB) | 122.5 MiB | 107.6–127.8 MiB | 6 row groups |
+| 12 | 135.3 MiB | 127.5–141.4 MiB | 4 |
+| 25 | 138.7 MiB | 137.9–139.5 MiB | 5 |
+| 27 | 49.4 MiB | 49.2 MiB | 1 (small row groups merged) |
+| 86 (2026-10-20, ties) | 111.1 MiB | 159.3, 174.0 MiB | 2 of the 3 planned |
+| 109 | 139.7 MiB | 137.9–141.4 MiB | 2 |
+
+- **The size measure tracks the writer** where row groups are split: within 1.3% of the aim in
+  runs 25, 27 and 109, and −12% to +5% in run 10, whose rows of up to 3.3 MB are each a few
+  percent of an aim. For run 86's source row group the footer's estimate of the plain-encoded
+  size (`E`) and the rows' measured plain sizes agree within 0.8% (`total_byte_size`
+  349,489,409, `E` 349,580,673, measured 352,393,725).
+- **Ties decide run 86.** Its source row group (`2026-10-20-data0004`, row group 2, 333 MiB,
+  9,914 rows) has second-precision timestamps, 1,504 distinct, and two tie groups of 82 and
+  80 MiB (46 rows at 13:54:02, 4 at 13:54:04). The aim falls inside the second group, so the row
+  group runs to its end (174 MiB), and the remaining 159 MiB stays one row group (spec "Cutting
+  a resize run"). Ending before the tie, at 95 MiB, would have allowed 95 + 111 + 127; the rule
+  decides row by row as rows reach the writer, so it can't go back to the boundary before a
+  tie. Both are under the maximum, so no warning.
+- **Merging small row groups can shrink them.** `users_messages` 2026-09's 30 daily row
+  groups (three dictionary-encoded integer columns, `total_byte_size` 42.0 MB in all) became
+  one of 20.8 MB: the month's values encode in half the bytes as one row group. The aim, the
+  sources' sum, was 2× the result; with one row group planned it changed nothing.
+- **Cost.** Resizing added nothing measurable: 5,729 s against 5,719 s, and 1.55 GiB anon
+  against 1.38 GiB (the two runs ran side by side).
+
+Re-check: the `staged run … resized, aiming at …` lines in the run's `stderr`; the output row
+groups with `duckdb -c "select row_group_bytes from parquet_metadata('<out>/*.parquet')"`; the
+ties with a `group by "timestamp"` over that row group's rows (`file_row_number`).
+
+## A chunk's size alone is too loose a page bound for the batch
+
+A decode run plans `5P + n·H` before its batch (spec "Memory and threads"), so a chunk bounded
+by its `total_uncompressed_size` can leave its run no batch long before three times it nears
+the budget, which is where the refusal looks. `messages` 2026-10-03's first daily file has a
+717 MB `msg` chunk. Re-encoded alone at zstd(15) through `bin/contained` under
+`--memory-limit 4GiB` (budget 3,020 MiB; three times the chunk fits) with that chunk bounded
+by its size, the run planned 4.6 GB, which leaves nothing for a batch: it got one-row batches
+and one thread, and wrote 5,637,777 bytes. Its page headers give a largest page of 415 MB
+(the daily files' writer, arrow-rs 59.2 under DataFusion, packs many of the 3 MB rows into a
+page), which leaves a 15 MB batch and 8 threads: so bounded, the run wrote 5,528,059 bytes in
+6.8 s. Under 8 GiB, where even the size bound leaves the full 64 MiB batch, it writes
+5,347,182 bytes either way, byte for byte. At 8 GiB and zstd(15) over 14 columns, chunks of
+1,012–2,099 MiB with small pages would lose their full batch to the size bound; the acceptance
+months have none, and the coalesced tree's one larger chunk (2,368 MiB) is over a third of the
+budget, so its headers are read anyway.
+
+So a chunk's headers are also read when its size, as `P`, would cut its run's batch where a
+small page wouldn't (`5 × size + n·H + 4 × 64 MiB` over the budget, `n·H + 4 × 64 MiB`
+within it). Where the real pages are small, the outputs are then those of any larger limit:
+`tests/reencode.rs`, `a_chunk_whose_size_would_cut_the_batch_is_bounded_by_its_pages` (an 8
+MiB chunk of 1 MiB pages, a budget 20 MiB above `n·H + 4 × 64 MiB`) checks the full batch and
+byte-identical outputs. Re-check: re-encode that one file under `--memory-limit 4GiB` and under
+the default, and compare the `staged run` lines' batch and threads and the manifests'
+`max_page_uncompressed`.

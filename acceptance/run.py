@@ -25,8 +25,8 @@ directory under --scratch. Then:
 - with --pgdt-image, pgdt (DataFusion, contained) declares the outputs' order with `CREATE
   EXTERNAL TABLE … WITH ORDER`, and an `EXPLAIN` of an ordered scan must hold no `SortExec`.
 
-Wall time, memory (anon max and memory.peak, from bin/contained) and output sizes go to a
-summary: a table on stdout, and JSON in --summary.
+Wall time, CPU-seconds, memory (anon max and memory.peak, from bin/contained) and output sizes go
+to a summary: a table on stdout, and JSON in --summary.
 
 Runs:
 - `--month TABLE:YYYY-MM` runs from the daily files under --daily, a reflink copy of the
@@ -291,6 +291,7 @@ class Result:
     args: list[str] = field(default_factory=list)
     exit: int | None = None
     secs: float | None = None
+    cpu_secs: float | None = None
     anon_max: int | None = None
     memory_peak: int | None = None
     oom_kill: int | None = None
@@ -330,7 +331,7 @@ def last_report(path: Path) -> list[str] | None:
 
 
 def run_one(a, table: str, ym: str, source: str) -> Result:
-    label = f"{table}-{ym}-{source}"
+    label = f"{table}-{ym}-{source}" + (f"-{a.tag}" if a.tag else "")
     r = Result(label, table, ym, source)
     run = a.scratch / label
     if run.exists():
@@ -392,6 +393,7 @@ def run_one(a, table: str, ym: str, source: str) -> Result:
     if rep:
         r.secs, r.anon_max, r.oom_kill = float(rep[1]), int(rep[3]), int(rep[5])
         r.memory_peak = int(rep[4]) if rep[4].isdigit() else None
+        r.cpu_secs = float(rep[6]) if re.fullmatch(r"[\d.]+", rep[6]) else None
     if r.exit != 0:
         r.checks["exit"] = f"FAILED: exit {r.exit}: {tail((run / 'stderr').read_text(), 2)}"
         return r
@@ -499,6 +501,8 @@ def main() -> int:
     ap.add_argument("--file-target", default="150MiB")
     ap.add_argument("--compression", default="zstd(15)", help="'none' passes no --compression (copy only)")
     ap.add_argument("--extra", action="append", default=[], help="another argument for parquet-resize write")
+    ap.add_argument("--tag", default="", help="appended to each run's label, which names its directory and "
+                    "container, so runs of one month with other --extra can share --scratch or run at once")
     ap.add_argument("--pgdt-image", default=env("PR_PGDT_IMAGE", PGDT_IMAGE),
                     help="pgdt's release image for the EXPLAIN check; '' skips it (env PR_PGDT_IMAGE)")
     ap.add_argument("--hash-memory", default="4GB", help="DuckDB's memory_limit for the content hash")
@@ -533,13 +537,14 @@ def main() -> int:
         summary.write_text(json.dumps({"binary": str(a.binary), "runs": [asdict(x) | {"ok": x.ok} for x in results]},
                                       indent=2) + "\n")
 
-    print("| Run | Exit | Wall | Anon max | memory.peak | In | Out (files, kept) | min / median / max | Result |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print("| Run | Exit | Wall | CPU | Anon max | memory.peak | In | Out (files, kept) | min / median / max | Result |")
+    print("|---|---|---|---|---|---|---|---|---|---|")
     gib = lambda n: f"{n / (1 << 30):.2f} GiB" if n is not None else "?"
     for r in results:
         size = " / ".join(f"{x:,.1f}" for x in r.sizes_mib) + " MiB" if r.sizes_mib else ""
         bad = [f"{k}: {v}" for k, v in r.checks.items() if v not in ("ok", "skipped")]
-        print(f"| {r.label} | {r.exit} | {r.secs if r.secs is not None else '?'} s | {gib(r.anon_max)} | "
+        print(f"| {r.label} | {r.exit} | {r.secs if r.secs is not None else '?'} s | "
+              f"{r.cpu_secs if r.cpu_secs is not None else '?'} s | {gib(r.anon_max)} | "
               f"{gib(r.memory_peak)} | {mib(r.input_bytes)} ({r.inputs}) | {mib(r.output_bytes)} "
               f"({r.outputs}, {r.kept}) | {size} | {'ok' if r.ok else '; '.join(bad)} |")
     log(f"summary in {summary}")

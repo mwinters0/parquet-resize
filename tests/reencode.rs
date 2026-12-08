@@ -70,7 +70,12 @@ fn run(options: &Options, stop: &Stop, events: &mut dyn FnMut(&Event)) -> Result
         Some(options.threads.map_or(1, |t| t.get())),
     )
     .unwrap();
-    let inputs = read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
+    let inputs = read_inputs_bounding_pages(
+        &options.inputs,
+        &options.sort,
+        limits.memory_budget,
+        options.compression.map(|c| c.codec),
+    )?;
     let plan = Plan::estimate(&inputs, options);
     parquet_resize::normalize::check_codecs(&inputs, &plan.classification, options)?;
     let Mode::Write(w) = &options.mode else {
@@ -535,6 +540,7 @@ fn page_headers_bound_chunks_too_large_to_bound_by_their_size() {
         &[a],
         &parquet_resize::options::SortRequest::Declared,
         budget,
+        None,
     )
     .unwrap();
     let body = inputs.files[0].row_groups[0].chunks[leaf::BODY as usize];
@@ -547,6 +553,70 @@ fn page_headers_bound_chunks_too_large_to_bound_by_their_size() {
     let id = inputs.files[0].row_groups[0].chunks[leaf::ID as usize];
     assert!(!id.max_page_from_headers);
     assert_eq!(id.max_page, id.uncompressed_bytes);
+}
+
+#[test]
+fn a_chunk_whose_size_would_cut_the_batch_is_bounded_by_its_pages() {
+    use parquet_resize::normalize::{BATCH_MAX, settings::codec_memory, spill::SPILL_BUFFER};
+    let fx = Fixture::new();
+    // 2,000 bodies of 4 KiB: an 8 MiB chunk of pages of about 1 MiB, as above.
+    let batch = events(&ts(0, 2000), 0);
+    let bodies = (0..2000)
+        .map(|i| Some(format!("{i:04}").repeat(1024)))
+        .collect();
+    let a = fx.write(
+        "a.parquet",
+        sorted()
+            .compression(Compression::SNAPPY)
+            .row_group(with_bodies(&batch, bodies)),
+    );
+    // A budget that holds the column writers, a full batch and five 1 MiB pages, but not five
+    // times the whole chunk, though three times it fits: so the chunk's size alone wouldn't be
+    // refused, but would cut the batch (as a 717 MB chunk of small pages did under 4 GiB).
+    let leaves = footer(&a).file_metadata().schema_descr().num_columns() as u64;
+    let per_column = (2 << 20) + SPILL_BUFFER as u64 + codec_memory(Compression::SNAPPY);
+    let wanted = leaves * per_column + 4 * BATCH_MAX + (20 << 20);
+    // Above 640 MiB the budget is 80% of the limit less 256 MiB.
+    let limit = (wanted + (256 << 20)).div_ceil(80) * 100;
+    let budget = Limits::discover(Some(limit), Some(1))
+        .unwrap()
+        .memory_budget;
+    assert!((wanted..wanted + (1 << 20)).contains(&budget), "{budget}");
+    let (out, staging) = dirs(&fx, "tight");
+    let limit = limit.to_string();
+    let args = ["--compression", "snappy", "--memory-limit", &limit];
+    let mut batches = Vec::new();
+    let m = run(
+        &options(&out, &staging, &args, std::slice::from_ref(&a)),
+        &Stop::new(),
+        &mut |e| {
+            if let Event::Staged(s) = e {
+                batches.push(s.batch_bytes);
+            }
+        },
+    )
+    .unwrap();
+    let body = footer(&a)
+        .row_group(0)
+        .column(leaf::BODY as usize)
+        .uncompressed_size() as u64;
+    assert!(body * 3 < budget && body * 5 + wanted - (20 << 20) > budget);
+    assert_eq!(
+        batches,
+        [BATCH_MAX],
+        "the batch was cut for a page the chunk doesn't have"
+    );
+    assert!(
+        m.outputs[0].max_page_uncompressed < body / 4,
+        "{} of {body}",
+        m.outputs[0].max_page_uncompressed
+    );
+    // The same bytes as with room to spare.
+    let (roomy, r) = write_ok(&fx, "roomy", &["--compression", "snappy"], &[a]);
+    assert_eq!(
+        std::fs::read(&output_paths(&out, &m)[0]).unwrap(),
+        std::fs::read(&output_paths(&roomy, &r)[0]).unwrap()
+    );
 }
 
 /// Two inputs needing a codec change, so two decode runs.
@@ -627,6 +697,7 @@ fn staging_files_go_as_soon_as_their_rows_are_copied() {
         &inputs,
         &parquet_resize::options::SortRequest::Declared,
         1 << 30,
+        None,
     )
     .unwrap();
     let rg = summary.files[0].row_groups[0].compressed_bytes;

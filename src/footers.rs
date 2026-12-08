@@ -14,8 +14,10 @@
 //!
 //! **Page bounds.** Each chunk's largest page is bounded by its `total_uncompressed_size`.
 //! Given a memory budget, [`read_inputs_bounding_pages`] reads the page headers of every chunk
-//! whose bound, times three, exceeds the budget ([`crate::pages`]), while its input is open,
-//! and bounds it by its largest page instead (`docs/spec.md`, "Memory and threads").
+//! that bound is too loose for ([`crate::normalize::reads_page_headers`]: times three it
+//! exceeds the budget, or it would cut its decode run's batch), while its input is open
+//! ([`crate::pages`]), and bounds it by its largest page instead (`docs/spec.md`, "Memory and
+//! threads").
 
 mod encryption;
 
@@ -311,21 +313,23 @@ pub fn read_inputs(paths: &[PathBuf], request: &SortRequest) -> Result<Inputs> {
     read_inputs_with(paths, request, None)
 }
 
-/// [`read_inputs`], and the page headers of every chunk whose `total_uncompressed_size` times
-/// three exceeds `budget`, to bound its pages by the largest instead (`docs/spec.md`, "Memory
-/// and threads").
+/// [`read_inputs`], and the page headers of every chunk whose `total_uncompressed_size` is too
+/// loose a bound under `budget`, re-encoding with `codec` (`--compression`'s, if given), to
+/// bound its pages by the largest instead ([`crate::normalize::reads_page_headers`];
+/// `docs/spec.md`, "Memory and threads").
 pub fn read_inputs_bounding_pages(
     paths: &[PathBuf],
     request: &SortRequest,
     budget: u64,
+    codec: Option<crate::options::Codec>,
 ) -> Result<Inputs> {
-    read_inputs_with(paths, request, Some(budget))
+    read_inputs_with(paths, request, Some((budget, codec)))
 }
 
 fn read_inputs_with(
     paths: &[PathBuf],
     request: &SortRequest,
-    budget: Option<u64>,
+    budget: Option<(u64, Option<crate::options::Codec>)>,
 ) -> Result<Inputs> {
     let mut collector = Collector::new(request);
     for (index, path) in paths.iter().enumerate() {
@@ -505,7 +509,7 @@ impl<'a> Collector<'a> {
         index: usize,
         path: &Path,
         footer: Footer,
-        budget: Option<u64>,
+        budget: Option<(u64, Option<crate::options::Codec>)>,
     ) -> Result<()> {
         let name = label(index, path);
         if let Some(&earlier) = self.seen.get(&footer.file_id) {
@@ -563,7 +567,15 @@ impl<'a> Collector<'a> {
                 let uncompressed = refuse_negative("uncompressed size", col.uncompressed_size())?;
                 let mut max_page = uncompressed;
                 let mut max_page_from_headers = false;
-                if budget.is_some_and(|b| u128::from(uncompressed) * 3 > u128::from(b)) {
+                if budget.is_some_and(|(b, codec)| {
+                    crate::normalize::reads_page_headers(
+                        uncompressed,
+                        col.compression_codec(),
+                        rg.num_columns(),
+                        codec,
+                        b,
+                    )
+                }) {
                     let at = || format!("{}, column `{}`", rg_name(), col.column_path().string());
                     let walk =
                         crate::pages::largest_page(&footer.file, col).map_err(|e| match e {

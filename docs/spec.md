@@ -81,9 +81,14 @@ parquet-resize write [OPTIONS] --out-dir DIR --name FORMAT [--staging-dir DIR] [
   name the outputs in its manifest.
 - The manifest goes to stdout, or to `--manifest PATH`. Progress goes to stderr: one line per
   decode run once pass 1 has staged it (`staged run 2/9 (input 4): 12 row group(s) re-encoded,
-  73400320 bytes, 8 thread(s), 41.07s`), and one line per output once it is written and
-  verified, giving its name, how it was made, row groups, bytes and seconds (`wrote
-  part01.parquet (rewritten): 35 row group(s), 157286400 bytes, 2.31s`).
+  73400320 bytes, 8 thread(s), 41.07s; memory planned 1514738688 (batch 67108864), peak RSS
+  1203765248`), and one line per output once it is written and verified, giving its name, how
+  it was made, row groups, bytes and seconds (`wrote part01.parquet (rewritten): 35 row
+  group(s), 157286400 bytes, 2.31s`). A decode run's line gives the memory planned for it (see
+  "Memory and threads") and the most the process held resident while it ran (`VmHWM`, reset as
+  the run starts; `unknown` where it can't be read), and for a resize run the aim per row group
+  and the smallest and largest `total_byte_size` written (`resized, aiming at 134217728:
+  120795955 to 140509184 bytes uncompressed`). The last line gives the peak RSS of pass 2.
   `plan` prints a summary line and the warnings there instead. `write` prints the manifest
   after the outputs are renamed into place.
 
@@ -516,14 +521,21 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
     `total_uncompressed_size` (exact, give or take headers and a dictionary page, for a chunk
     of one page), and the offset index records only compressed page sizes; for data that
     compresses 1000×, those bound nothing (`findings.md`). So each chunk's bound is its
-    `total_uncompressed_size`, unless that × 3 exceeds the budget: then its page headers are
-    read, in file order, while its input is open for its footer (each header is a few bytes at
-    a page's start, and the walk skips each page's compressed bytes to the next header; no data
-    page is read), and its bound is the largest `uncompressed_page_size` among them, dictionary
-    page included. That is sound, costs nothing for ordinary chunks, and reads headers only for
-    the few chunks that could fail the check, moving forward through each one (on an HDD, a
-    short seek per page). `plan` does the same, with the budget it reports, and the manifest's
-    `max_page_uncompressed` is that bound.
+    `total_uncompressed_size`, unless that is too loose for the budget: unless that × 3
+    exceeds the budget (the run could be refused for a page it doesn't have), or a decode run
+    with that as its largest page could not have a full batch where a small page would leave
+    room for one (`5 × size + n·H + 4 × 64 MiB` exceeds the budget, and `n·H + 4 × 64 MiB`
+    doesn't; `n·H` with the chunk's output codec; see below). The batch would otherwise be cut
+    for a page the chunk doesn't have, and the outputs' bytes would depend on the memory limit:
+    under a 4 GiB limit, a 717 MB chunk whose largest page is 415 MB got one-row batches and
+    one thread, where that page leaves a 15 MB batch and 8 threads (`findings.md`). Then
+    its page headers are read, in file order, while its input is open for its footer (each
+    header is a few bytes at a page's start, and the walk skips each page's compressed bytes to
+    the next header; no data page is read), and its bound is the largest
+    `uncompressed_page_size` among them, dictionary page included. That is sound, costs nothing
+    for ordinary chunks, and reads headers only for the few chunks large against the budget,
+    moving forward through each one (on an HDD, a short seek per page). `plan` does the same,
+    with the budget it reports, and the manifest's `max_page_uncompressed` is that bound.
 - **Decode batches** are sized in bytes: a row group's rows per batch are the batch target `S`
   (below) over its decoded bytes per row, at least one row and at most the row group. A chunk's
   decoded bytes are estimated as its values × their Arrow width (16 for a byte array's offset
@@ -561,8 +573,10 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   - and the rest to threads, each holding a page assembled and its compressed copy:
     `T = clamp((R − 2S) / 2 MiB, 1, --threads or the CPU quota)`.
 
-  The codec states usually dominate (`n·H` is about 420 MiB for six columns at zstd(15)), and
-  they don't depend on T; the threads themselves cost little.
+  The codec states are budgeted at their largest (`n·H` is about 420 MiB for six columns at
+  zstd(15)), and they don't depend on T; the threads themselves cost little. zstd sizes a
+  context to its source, so a column whose pages are at most 1 MiB holds about 17 MiB at level
+  15, and the estimate errs high for all but the columns holding giant values (`findings.md`).
 - **Footers** are small: 1.7 MB for a month of 879 row groups (`findings.md`). Planning keeps
   only what it needs per row group (sizes, sort-column statistics, and per chunk its codec,
   page bound and writer settings). Each input's full footer and page index is read again when
@@ -607,8 +621,9 @@ metadata above, and it drops a bloom filter it can't read, where this tool refus
 - Each rewritten output is written through a `BufWriter` to its temp name, then fsynced and
   verified, before the next output is started.
 - Each kept file is **hard-linked** to its temp name, following a symlinked input to its file.
-  Where a hard link isn't possible (another filesystem, or one without hard links), the
-  fallback is a reflink copy (`FICLONE`), then a byte copy, hashed as it is read, and fsynced.
+  Where a hard link isn't possible (another filesystem, another mount of the same one, as a
+  container's read-only input mount is, or one without hard links), the fallback is a reflink
+  copy (`FICLONE`), then a byte copy, hashed as it is read, and fsynced.
   The input is never moved or modified.
 - When every output has been written and verified, each is renamed to its final name in
   order, with `RENAME_NOREPLACE` so a file that appeared under the name meanwhile is never
@@ -741,10 +756,10 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   reports exact figures.
 - `max_page_uncompressed` is the largest page bound (see "Memory and threads") among the
   chunks of its copied row groups and of the source row groups its re-encoded ones are decoded
-  from: a chunk's `total_uncompressed_size`, or, where that × 3 exceeds the budget, its largest
-  page from its page headers. A chunk's size is exact, give or take headers and a dictionary
-  page, for a chunk of one page, and an upper bound otherwise: the offset index records only
-  compressed page sizes.
+  from: a chunk's `total_uncompressed_size`, or, where that is too loose for the budget, its
+  largest page from its page headers. A chunk's size is exact, give or take headers and a
+  dictionary page, for a chunk of one page, and an upper bound otherwise: the offset index
+  records only compressed page sizes.
 - `sources` lists, in order, the row groups of each input an output holds, with `mode`
   `copied`, `reencoded`, or `kept` (the whole file, as is). A source row group that resizing
   splits across outputs is listed in each. `staging` names the staging file of re-encoded row
@@ -855,11 +870,13 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
      read-only and the output and staging directories read-write, each at its own path, in
      `release/Containerfile`'s Debian image, so the release binary finds the glibc it was built
      against. It reports wall time, the most anon memory a once-a-second sample saw, the
-     cgroup's `memory.peak` (which counts page cache, so a long read takes it to the limit) and
-     its OOM kills.
+     cgroup's `memory.peak` (which counts page cache, so a long read takes it to the limit), its
+     OOM kills, and the CPU-seconds it used.
    - The script runs the release binary that `mise run release-build` leaves in `dist/` (or
      `--binary`). Each run writes into a fresh directory of its own under `--scratch`, which
-     must lie outside the trees it reads.
+     must lie outside the trees it reads, named for the table, month and source, plus `--tag`
+     if given, which also names its container, so runs of one month with other options can
+     share `--scratch` or run at once.
    - A rerun from coalesced output first reflink-copies (`cp --reflink=auto`) the month's files
      into its directory, and runs over that copy.
    - The content hash runs in the script's own process, with DuckDB held to a memory limit

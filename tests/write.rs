@@ -77,7 +77,12 @@ fn run_events(options: &Options, stop: &Stop, events: &mut dyn FnMut(&Event)) ->
         Some(options.threads.map_or(1, |t| t.get())),
     )
     .unwrap();
-    let inputs = read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
+    let inputs = read_inputs_bounding_pages(
+        &options.inputs,
+        &options.sort,
+        limits.memory_budget,
+        options.compression.map(|c| c.codec),
+    )?;
     let plan = Plan::estimate(&inputs, options);
     let Mode::Write(w) = &options.mode else {
         unreachable!()

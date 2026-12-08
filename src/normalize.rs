@@ -232,6 +232,9 @@ pub struct RunBudget {
     pub batch_bytes: u64,
     /// The encoder threads: `T`.
     pub threads: usize,
+    /// All the run is planned to hold: `5P + n·H + blooms + 2S + T × 2 × page limit`, at most
+    /// the budget unless `5P + n·H + blooms` alone exceeds it.
+    pub planned: u64,
 }
 
 /// What one encoding thread holds besides its column writers': the page it is cutting,
@@ -282,12 +285,45 @@ pub fn run_budget(
     let threads = usize::try_from((rest - 2 * batch_bytes) / PER_THREAD)
         .unwrap_or(usize::MAX)
         .clamp(1, limits.threads.max(1));
+    let planned = fixed
+        .saturating_add(2 * batch_bytes)
+        .saturating_add(PER_THREAD.saturating_mul(threads as u64));
     RunBudget {
         largest_page,
         per_column,
         batch_bytes,
         threads,
+        planned,
     }
+}
+
+/// Whether a chunk of `uncompressed` bytes, of codec `chunk_codec`, in row groups of `leaves` leaf
+/// columns, must have its page headers read for its largest page, rather than be bounded by its
+/// size (`docs/spec.md`, "Memory and threads"): when its size, times three, exceeds `budget`,
+/// so the run could be refused for a page it doesn't have; or when a decode run whose largest
+/// page bound is that size could not have a full batch ([`run_budget`]: `5P + n·H` leaves less
+/// than `4 × BATCH_MAX`), though one with a small page could. A batch cut down for a bound the
+/// pages don't reach would make outputs depend on the memory limit. `codec` is
+/// `--compression`'s, or `None`.
+pub fn reads_page_headers(
+    uncompressed: u64,
+    chunk_codec: parquet::basic::CompressionCodec,
+    leaves: usize,
+    codec: Option<crate::options::Codec>,
+    budget: u64,
+) -> bool {
+    let size = u128::from(uncompressed);
+    let budget = u128::from(budget);
+    if size * 3 > budget {
+        return true;
+    }
+    let codec_bytes = output_codec(chunk_codec, codec).map_or(0, codec_memory);
+    let per_column = DEFAULT_PAGE_SIZE as u64
+        + DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT as u64
+        + SPILL_BUFFER as u64
+        + codec_bytes;
+    let full_batch = u128::from(per_column) * leaves as u128 + 4 * u128::from(BATCH_MAX);
+    full_batch < budget && size * 5 + full_batch > budget
 }
 
 /// How many rows of a row group of `rows` rows and `decoded` bytes decoded make a batch of
@@ -327,6 +363,13 @@ pub struct Staged<'a> {
     /// The encoder threads, and the bytes a decoded batch aimed at ([`RunBudget`]).
     pub threads: usize,
     pub batch_bytes: u64,
+    /// The memory the run was planned to hold ([`RunBudget::planned`]), and the most the
+    /// process held resident while it ran ([`crate::limits::peak_rss`]), if that can be read.
+    pub planned_memory: u64,
+    pub peak_rss: Option<u64>,
+    /// A resize run's aim per row group (its `total_byte_size` over the planned count), and
+    /// the smallest and largest `total_byte_size` it wrote.
+    pub resized: Option<(u64, u64, u64)>,
     pub seconds: f64,
 }
 
@@ -343,7 +386,22 @@ impl std::fmt::Display for Staged<'_> {
             self.bytes,
             self.threads,
             self.seconds
-        )
+        )?;
+        if let Some((aim, min, max)) = self.resized {
+            write!(
+                f,
+                "; resized, aiming at {aim}: {min} to {max} bytes uncompressed"
+            )?;
+        }
+        write!(
+            f,
+            "; memory planned {} (batch {}), peak RSS ",
+            self.planned_memory, self.batch_bytes
+        )?;
+        match self.peak_rss {
+            Some(peak) => write!(f, "{peak}"),
+            None => f.write_str("unknown"),
+        }
     }
 }
 
@@ -380,6 +438,7 @@ pub fn normalize(
         };
         let blooms = setup.as_ref().map_or(0, |s| s.bloom_memory);
         let budget = run_budget(inputs, run, options, limits, blooms);
+        let measured = crate::limits::reset_peak_rss();
         let s = stage_run(
             inputs,
             r,
@@ -400,6 +459,24 @@ pub fn normalize(
             bytes: s.source.bytes,
             threads: budget.threads,
             batch_bytes: budget.batch_bytes,
+            planned_memory: budget.planned,
+            peak_rss: crate::limits::peak_rss().filter(|_| measured),
+            resized: match run.kind {
+                DecodeKind::Resize { row_groups: count } => {
+                    let total: u64 = run
+                        .row_groups
+                        .iter()
+                        .map(|&id| inputs.row_group(id).uncompressed_bytes)
+                        .fold(0, u64::saturating_add);
+                    let sizes = s.units.iter().map(|u| u.uncompressed_bytes);
+                    Some((
+                        total / count.max(1),
+                        sizes.clone().min().unwrap_or(0),
+                        sizes.max().unwrap_or(0),
+                    ))
+                }
+                DecodeKind::Recompress => None,
+            },
             seconds: started.elapsed().as_secs_f64(),
         });
         staged.push(s);

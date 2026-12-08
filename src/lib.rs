@@ -49,8 +49,12 @@ pub fn run(options: &Options) -> Result<()> {
         options.threads.map(std::num::NonZeroUsize::get),
     )
     .map_err(|e| Error::Usage(e.to_string()))?;
-    let inputs =
-        footers::read_inputs_bounding_pages(&options.inputs, &options.sort, limits.memory_budget)?;
+    let inputs = footers::read_inputs_bounding_pages(
+        &options.inputs,
+        &options.sort,
+        limits.memory_budget,
+        options.compression.map(|c| c.codec),
+    )?;
     test_hooks::pause("read", &stop);
     stop.check()?;
     let row_groups = inputs.non_empty_row_groups().count();
@@ -102,8 +106,10 @@ pub fn run(options: &Options) -> Result<()> {
             let manifest = write::write(&inputs, options, w, &plan, &limits, &stop, &mut |e| {
                 eprintln!("parquet-resize: {e}")
             })?;
+            let peak = limits::peak_rss().map_or_else(|| "unknown".to_owned(), |b| b.to_string());
             eprintln!(
-                "parquet-resize: verified {} output(s) and renamed them into {}",
+                "parquet-resize: verified {} output(s) and renamed them into {}; pass 2 peak \
+                 RSS {peak}",
                 manifest.outputs.len(),
                 w.out_dir.display()
             );

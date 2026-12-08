@@ -515,3 +515,25 @@ fn the_real_root_answers() {
         assert!(limits.memory_budget <= limits.memory_limit.bytes);
     }
 }
+
+#[test]
+fn peak_rss_counts_what_was_touched_and_resets() {
+    let Some(before) = peak_rss() else {
+        eprintln!("no VmHWM in /proc/self/status; skipped");
+        return;
+    };
+    assert!(before > 0);
+    // Touch 64 MiB, so the peak is at least that much above nothing.
+    let mut block = vec![0u8; 64 << 20];
+    for page in block.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    std::hint::black_box(&block);
+    let touched = peak_rss().expect("read once");
+    assert!(touched >= 64 << 20, "VmHWM {touched} after touching 64 MiB");
+    drop(block);
+    if reset_peak_rss() {
+        // Freed to the OS (a block this large is its own mapping), so the reset peak is lower.
+        assert!(peak_rss().expect("read once") < touched);
+    }
+}

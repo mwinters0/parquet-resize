@@ -12,6 +12,7 @@ When an item is settled, delete it here and leave the spec saying what is.
   128/512 MiB made `--file-target 100MiB` alone a usage error. Consequence: the datanommer
   pipeline's `--file-target 150MiB` gets 75–300 MiB, while its v1 contract says 120–225 MiB.
   The pipeline should pass `--file-min`/`--file-max` explicitly, or the defaults should change.
+  On the acceptance months every `messages` output fell within 120–225 MiB anyway (findings).
 - **`--no-sort-order`** was added (spec "Declared sort order"): without it, the null-in-sort-column
   error's advice ("run without an order") couldn't be followed when the inputs declare one.
 - **`--sort-column` syntax**: dotted leaf paths, comma-separated or repeated, `:asc`/`:desc`;
@@ -65,14 +66,21 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **The size measure** (spec "Cutting a resize run"): rows are measured by their plain-encoded
   size plus a byte, scaled per source row group by its `total_byte_size` over the footer's
   estimate of the same sum. A proxy, chosen so cut points don't depend on decode batches; the
-  writer's real `total_byte_size` of the result can differ (2% on the test table).
+  writer's real `total_byte_size` of the result can differ: within 1.3% of the aim where 2026-10
+  was split into row groups, but half the aim where `users_messages`' 30 dictionary-encoded
+  row groups merged into one (findings, "Resizing on real data").
 - **The cut rule**: aim at `U / n` with `n` the plan's count; cut at the boundary nearest the
   aim; a tail under half an aim joins the last row group; a row that would take a row group
   over the maximum starts a new one only if what it leaves is at least the minimum. Small
   leftover row groups (below the minimum) can still occur next to a giant value.
 - **Ties**: a row group held open by a tie may exceed `--row-group-max`, with a new warning
   kind, `resized_row_group_over_max`, also used (with another detail) when the measure falls
-  short of what the writer counted.
+  short of what the writer counted. The rule decides row by row, so it can't go back to the
+  boundary before a tie group: 2026-10-20's second-precision timestamps, with two tie groups
+  of ~80 MiB, gave 174 + 159 MiB where 95 + 111 + 127 was possible (findings). Doing better means
+  holding a tie group before writing it, which no bound limits.
+- **Lone small row groups stay**: a row group under the minimum between two within the bounds
+  is a run of one, and isn't resized. 24 of 2026-10's 32 small row groups stayed so.
 - **Byte-string sort keys must differ within 56 bytes** to cut between them, a margin under
   arrow-rs's 64-byte statistics truncation. Sort keys sharing longer prefixes resize into
   fewer, larger row groups.
@@ -103,19 +111,44 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **Key-value metadata compares as a set**; outputs take the first input's order.
 
 ### Memory and determinism
-- **Budget** = min(limit − 384 MiB, 80 % × limit − 256 MiB), pgdt's constants, fitted to pgdt's
-  workload, not this one.
-- **Encoder memory formula** (spec "Memory and threads"): zstd state from its level parameters
-  (68 MiB at level 15) per column writer, brotli taken as 64 MiB, 5 × the largest page, 64 MiB
-  decode batches. All estimated from source, none measured under a cgroup.
+- **Budget** = min(limit − 384 MiB, 80 % × limit − 256 MiB), pgdt's constants. At 8 GiB it
+  never bound on the acceptance months (every run got the full batch and 8 threads; the largest
+  peak RSS was 3.33 GB of the 6.15 GiB budget; findings, "Memory: what pass 1 holds"), so the
+  reserve and margin are untested against this tool's own overheads under a tight limit.
+- **The codec term of the encoder formula errs high**: 68 MiB of zstd(15) state per column
+  writer, where pages of at most 1 MiB get a context of about 17 MiB (findings). Harmless at
+  8 GiB; under a small limit it shrinks batches and threads more than needed. Sizing it from
+  each column's largest page would follow zstd. brotli's 64 MiB is still unmeasured.
 - **Byte-identical outputs across memory limits only while the budget holds a full 64 MiB
   batch**: arrow-rs cuts pages every 20,000 values counted from each write call, so page
   boundaries depend on batch boundaries (findings).
+- **Which chunks' page headers are read** (spec "Memory and threads"): those three times
+  over the budget, and those whose size as the page bound would cut their run's batch. The
+  second test counts `n·H` with the chunk's own output codec and leaves out the bloom term, which
+  is known only once a resize run is planned, so a resize run with large bloom filters can
+  still get a batch cut by a loose bound.
 
 ## Known gaps and untested paths
 
-- **No acceptance run on real data with `write` yet.** Peak memory, wall time, and the memory
-  constants above need checking in the 8 GiB container (`mise run acceptance`).
+- **Pass 1 keeps about one core busy** whatever `--threads` (findings, "Pass 1 keeps one core
+  busy"): one column (`msg`) holds nearly every byte, and columns are the only parallelism, so
+  a zstd(15) month takes 4–6× the pgdt coalesce's time (2026-10: 5,719 s against 1,110 s). Ways
+  out, each to be weighed against memory: encode several row groups (or decode runs) at once,
+  as pgdt's 8 row-group writers do; overlap decoding with encoding; or compress a column's
+  pages in parallel. Production's speed on its HDD node is unmeasured either way.
+- **The association tables need resizing** to match the pgdt coalesce: re-encoding keeps the
+  30 daily row groups of `users_messages`, 26.7 MiB where pgdt's one row group is 7.2 MiB;
+  `--row-group-target 128MiB` gives 7.2 MiB (findings). The pipeline should pass it (the v1
+  contract's row-group size), at least for those tables.
+- **`peak RSS` in the progress lines** includes what the allocator still holds from the run
+  before (the high-water mark is reset to the current RSS as each run starts), so it is an upper
+  bound on a run's own memory, and the pass 2 figure after re-encoding is mostly pass 1's.
+- **Kept files are never hard-linked across mounts**: `link(2)` fails with `EXDEV` between two
+  mount points even of one filesystem, so a container that mounts its inputs read-only apart
+  from `--out-dir` (as `bin/contained` does) reflinks kept files, or byte-copies them where the
+  filesystem has no reflinks (findings). The acceptance reruns therefore exercise the reflink,
+  not the hard link. The pipeline's pod should mount the inputs and `--out-dir` as one
+  filesystem mount if hard links matter (ext4).
 - **Untested by integration tests**: column orders that differ from the schema's (only inputs
   declaring none are tested, by tampering) and legacy/deprecated statistics (arrow-rs can't
   write such files; unit tests only); encryption only on hand-tampered files.
@@ -128,9 +161,8 @@ When an item is settled, delete it here and leave the spec saying what is.
   sources lack statistics (dropped by the trim); sort keys of dictionary, `Float16`,
   `Decimal256` or descending columns in a real run (unit tests cover keys only); a bloom filter
   folded below its sources' share.
-- **Resizing's measure is only measured on the test table.** Dictionary-heavy columns, real
-  months, and footers without size statistics or null counts (which make the estimate, and so
-  the scaling, inexact) are unmeasured.
+- **Resizing is measured on one real month** (`messages` 2026-10) and one association month;
+  footers without null counts, and other tables' encodings, are unmeasured.
 - **Byte-identical outputs across memory limits** with resizing were seen at test scale only;
   the tests assert identical cut points, which the rule guarantees.
 - **Re-encoded chunks always get size statistics** (arrow-rs's default), even where the
@@ -145,6 +177,10 @@ When an item is settled, delete it here and leave the spec saying what is.
   chunk isn't exercised. The tests need unprivileged user namespaces; CI enables them with a
   sysctl and requires the tests to run (`PARQUET_RESIZE_REQUIRE_TMPFS`), which hasn't run on
   GitHub yet. Elsewhere they skip with a message.
+- **`failures::a_disk_that_fills_while_writing_exits_5_and_leaves_nothing_behind` failed
+  intermittently**: 2 of the first 19 full-suite runs on 2026-12-07, then none in 77 more (40
+  of them the failures binary alone at 32 threads). Its failure output wasn't captured, so the
+  cause (most likely the pause, fill and resume timing under load) is unknown.
 - **The test hooks are gated on `debug_assertions`**, not a feature: a release profile that
   turned debug assertions on would carry them.
 - **Truncated statistics** can make the order check refuse inputs that tie within the truncated
@@ -153,7 +189,8 @@ When an item is settled, delete it here and leave the spec saying what is.
   statistics (spec "Memory and threads").
 - **Bloom filters of a row group are held in memory** until written after it, up to 128 MiB
   each. A resize run's writers also hold each filter at its starting size while the row group
-  is written; the budget counts twice their sum, but it isn't measured.
+  is written; the budget counts twice their sum (`B`), but it isn't measured: neither the daily
+  files nor the coalesced months have bloom filters.
 - **A resize estimate in `plan` assumes pass 1 can cut**: a run where the first sort column is
   all one value gets fewer row groups in `write` than `plan` shows.
 - **`findings.md` cites `parquet` 59.2.0 line numbers** in its older sections, never re-checked
