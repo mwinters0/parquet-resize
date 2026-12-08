@@ -1,0 +1,147 @@
+# The release build (docs/spec.md, "Building and shipping"): dispatched by hand for one pushed
+# commit, it builds each target's archive natively on a runner of its architecture, runs the
+# suite on both, and leaves a DRAFT Release v<version> of the two archives and SHA256SUMS.
+# Publishing is release-publish.yml, run by the annotated tag the maintainer pushes once the
+# draft exists (`release/release.py`, "Build first, tag second"). There is no CI on push.
+#
+# **The workflow holds no logic.** Every `run:` step is one line of `release/release.py` (but
+# the AppArmor line the suite needs), which `release/test_release.py` holds to the script's
+# command line. The commit arrives as INPUT_REF in the environment, never interpolated into a
+# shell line, and the script validates it. Every action is pinned by commit, and every job holds
+# the permissions it uses and no more.
+name: release-build
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The full commit id to build, 40 hex characters; the draft is of this commit
+        required: true
+        type: string
+
+permissions: {}
+
+env:
+  INPUT_REF: ${{ inputs.ref }}
+  CONTAINER: docker
+  CARGO_TERM_COLOR: always
+
+jobs:
+  # Refuse before building: a ref that is not the commit, or a version a Release already
+  # carries. A draft is visible only to a token with push access, hence `contents: write`.
+  preflight:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 release/release.py preflight
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  x86-64-release:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 release/release.py build --target=x86_64-unknown-linux-gnu
+      - run: python3 release/release.py archive --target=x86_64-unknown-linux-gnu
+      - run: python3 release/release.py smoke --target=x86_64-unknown-linux-gnu
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: archive-x86_64-unknown-linux-gnu
+          path: dist/*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  arm64-release:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - run: python3 release/release.py build --target=aarch64-unknown-linux-gnu
+      - run: python3 release/release.py archive --target=aarch64-unknown-linux-gnu
+      - run: python3 release/release.py smoke --target=aarch64-unknown-linux-gnu
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: archive-aarch64-unknown-linux-gnu
+          path: dist/*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  # The suite on each architecture, with the Rust and nextest mise.toml pins. The full-disk
+  # tests mount a tmpfs in an unprivileged user namespace, which Ubuntu's AppArmor forbids by
+  # default; they must run here, not skip (docs/spec.md, "Testing").
+  x86-64-suite:
+    needs: preflight
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.10.8
+          install_args: rust aqua:nextest-rs/nextest/cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: python3 release/release.py suite
+        env:
+          PARQUET_RESIZE_REQUIRE_TMPFS: "1"
+
+  arm64-suite:
+    needs: preflight
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: jdx/mise-action@7e2b3c3d1450331892809a84e22e30e3f52c1e92 # v5.5.0
+        with:
+          version: 2026.10.8
+          install_args: rust aqua:nextest-rs/nextest/cargo-nextest
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+      - run: python3 release/release.py suite
+        env:
+          PARQUET_RESIZE_REQUIRE_TMPFS: "1"
+
+  # Only a build that passed everything is drafted.
+  draft:
+    needs: [x86-64-release, arm64-release, x86-64-suite, arm64-suite]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          pattern: archive-*
+          merge-multiple: true
+          path: dist
+      - run: python3 release/release.py checksums
+      - run: python3 release/release.py draft
+        env:
+          GH_TOKEN: ${{ github.token }}

@@ -902,25 +902,51 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
   a glibc at least that new. The container image brings its own.
 - mimalloc is the global allocator, as in pgdt. glibc's per-thread arenas can hold freed memory
   the budget doesn't see, and column-parallel encoding allocates from many threads.
-- The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. GitHub Actions
-  (`.github/workflows/ci.yml`) runs `cargo fmt --check`, `cargo clippy --all-targets -- -D
-  warnings`, `cargo doc --no-deps` with warnings denied, and `cargo nextest run` on every push
-  and pull request, with the Rust and nextest `mise.toml` pins (`jdx/mise-action`). Every
-  action is pinned by commit.
-- A tag `v*` (`release.yml`; it must be `v` + `Cargo.toml`'s version) builds the
-  `x86_64-unknown-linux-gnu` binary in the pinned image, and attaches it, with a checksum, to a
-  GitHub release (for `mise`'s `github:` backend). It also builds a `gcr.io/distroless/cc` image
-  (which includes glibc) holding only the binary, pushed to
-  `ghcr.io/mwinters0/parquet-resize:<version>`, which callers pin by digest. x86-64 only for now.
-- **One build, local and in CI**: `release/build.sh` (`mise run release-build`) runs
-  `release/Containerfile` under rootless podman. Its build stage is `debian:trixie-slim` pinned
-  by digest, with apt reading the snapshot that image records (so gcc and the crt objects are
-  that day's), and the Rust `mise.toml` pins, installed by Debian's `rustup`. Its runtime stage is
-  `gcr.io/distroless/cc-debian13`, pinned by digest. Both carry glibc 2.41 (`findings.md`).
-  Outputs, under `dist/`: `parquet-resize-v<version>-x86_64-unknown-linux-gnu/` (the binary and
-  `LICENSE`), the same as a `.tar.xz` (names sorted, owner root, mtimes the commit's), and
-  `SHA256SUMS`. The script then runs the binary in the Debian image and runs the image, and
-  each must print `parquet-resize <version>`.
+- The repo is `github.com/mwinters0/parquet-resize`, under Apache-2.0. There is **no CI on
+  push**: GitHub Actions runs only to release. Every action is pinned by commit.
+- **Two targets**, `x86_64-unknown-linux-gnu` and `aarch64-unknown-linux-gnu`, each built
+  natively on a runner of its own architecture (`ubuntu-24.04`, `ubuntu-24.04-arm`).
+- **Build first, tag second**, as pgdt releases:
+  1. The maintainer dispatches `release-build` for one pushed commit (`gh workflow run
+     release-build -f ref=<full SHA>`). It refuses a ref that is not a full commit id, and a
+     version a Release (draft or published) already carries. It then builds each target's
+     archive, runs it, runs the suite (the release script's tests, `cargo fmt --check`, `cargo
+     clippy --all-targets -- -D warnings`, `cargo doc --no-deps` with warnings denied, `cargo
+     nextest run`) on both architectures with the Rust and nextest `mise.toml` pins, and leaves
+     a **draft** Release `v<Cargo.toml's version>` of the two archives and `SHA256SUMS`.
+  2. The maintainer pushes an **annotated** tag `v<version>` on that commit. Its message is the
+     Release's text. `release-publish` refuses a tag that is lightweight or has an empty
+     message, names another version than its commit's `Cargo.toml`, or has no draft built from
+     its commit holding exactly the release's assets. It assembles the container image from
+     the draft's archives, pushes it untagged, checks that each architecture's binary in it is
+     its archive's byte for byte and runs, tags it `<version>`, `<major>.<minor>` and `latest`,
+     and last publishes the draft.
+
+  Nothing is announced before its binaries exist: a pushed tag is a feed entry at once. A
+  release is never repaired in place; a mistake is a new version.
+- **The workflows hold no logic.** Every step is one line of `release/release.py` (standard
+  library Python, ported from pgdt's release scripts), but the one lifting Ubuntu's AppArmor
+  restriction for the full-disk tests. `release/test_release.py` holds the workflows to the
+  script's command line, and tests the archive and every check against a fake GitHub.
+- **The build**: `release/release.py build` runs `release/Containerfile`. Its build stage is
+  `debian:trixie-slim` pinned by digest (a multi-architecture index), with apt reading the
+  snapshot that image records (so gcc and the crt objects are that day's), and the Rust
+  `mise.toml` pins, installed by Debian's `rustup`. Outputs, under `dist/`:
+  `parquet-resize-v<version>-<target>/` (the binary and `LICENSE`) and the same as a `.tar.xz`
+  (one top-level directory, names sorted, owner root, every mtime the commit's), which mise's
+  `github:` backend installs from the Release. The smoke run unpacks the archive and runs the
+  binary in the Debian image, and it must print `parquet-resize <version>`.
+- **The image**, `ghcr.io/mwinters0/parquet-resize`, is an index of `linux/amd64` and
+  `linux/arm64`, each the archive's files on `gcr.io/distroless/cc-debian13` pinned by digest
+  (`release/container/Containerfile`), which callers pin by digest. It is copied from the
+  archives, never compiled, so one runner builds both platforms without emulation, and its
+  binaries are the release's. Its base must be the build image's Debian release (the script
+  refuses another); both carry glibc 2.41 (`findings.md`). Root by default; callers pass
+  `--user`. GHCR makes a new package private: it is made public by hand once.
+- **Locally**, `mise run release-build` builds, archives and runs this host's target under
+  rootless podman, and `mise run release-rehearse` runs the suite, that, and the image built
+  from the archive and run. The `/release` skill (`.claude/skills/release/`) prepares a release:
+  checks, the version bump, the rehearsal, and the commands the maintainer runs.
 
 ## Testing
 

@@ -1,15 +1,28 @@
 [tools]
 # Every tool is pinned exactly (docs/spec.md, "Building and shipping"); there is no
-# rust-toolchain.toml. `release/build.sh` reads the Rust version from the next line, and CI
-# installs the first two tools.
+# rust-toolchain.toml. `release/release.py` reads the Rust version from the next line, and the
+# release workflow's suite installs the first two tools.
 rust = { version = "1.100.1", components = "clippy,rustfmt", profile = "minimal" }
 "aqua:nextest-rs/nextest/cargo-nextest" = "0.9.146"
 # The acceptance script (PEP 723: its Python and packages are pinned in its header).
 uv = "0.12.17"
 
 [tasks.release-build]
-description = "Build the release binary, archive and image in the pinned Debian image (rootless podman)"
-run = "release/build.sh"
+description = "Build this host's release binary and archive into dist/ in the pinned Debian image, and run it (rootless podman)"
+run = [
+  "python3 release/release.py build",
+  "python3 release/release.py archive",
+  "python3 release/release.py smoke",
+]
+
+[tasks.release-rehearse]
+description = "What the release workflows run, for this host's target: the suite, the build, and the image built from the archive and run"
+run = [
+  "python3 release/release.py suite",
+  { task = "release-build" },
+  "python3 release/release.py image",
+  "python3 release/release.py image-smoke",
+]
 
 [tasks.acceptance]
 description = "Run the acceptance script on real data, never in CI: mise run acceptance -- --daily DIR --scratch DIR …"

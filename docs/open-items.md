@@ -150,6 +150,17 @@ When an item is settled, delete it here and leave the spec saying what is.
   bounds rather than have its headers walked in the file, which for a run too large for memory
   would be a second pass over it. Neither path has been met on real data.
 
+### Releases
+- **No build provenance or third-party notices**, unlike pgdt (spec "Building and shipping").
+  A release's archives are verified by `SHA256SUMS` alone, plus GitHub's own attestation of
+  each asset if the repository turns on immutable releases. Adding `actions/attest` to the
+  draft and image jobs, and a `THIRD-PARTY-NOTICES` from `cargo-about`, are each a small step.
+- **The smoke run checks `--version` only**: there are no committed Parquet fixtures to run the
+  binary on, so a release binary that starts but mis-handles data is caught only by the suite,
+  which runs the debug build on the runner, not the shipped one.
+- **The suite runs on the runner, not in the pinned Debian image** (pgdt runs its own in the
+  image), so it tests against Ubuntu's glibc, not the one the release links.
+
 ## Known gaps and untested paths
 
 - **Pass 1's parallelism is across decode runs**, up to `--threads` at once (spec "Memory and

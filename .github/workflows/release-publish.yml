@@ -1,0 +1,113 @@
+# The release publication (docs/spec.md, "Building and shipping"): a pushed `v*` tag publishes
+# the draft Release release-build.yml made for it, after the container image assembled from the
+# draft's two archives has run on each architecture and been tagged
+# (`release/release.py`, "Build first, tag second").
+#
+# The tag must be annotated: its message becomes the Release body. The draft is found by the
+# tag's name and checked against the tag's commit; a tag with no matching draft fails here,
+# loudly, before anything is pushed. Every check is in `release/release.py` (`plan_publish`),
+# and the tag name arrives as GITHUB_REF_NAME, never interpolated into a shell line. Every
+# action is pinned by commit.
+name: release-publish
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+env:
+  CONTAINER: docker
+
+jobs:
+  # The draft's archives, the bytes to be published: a draft is visible only to a token with
+  # push access, so this job hands them to the image jobs, which hold none.
+  fetch:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 release/release.py fetch --target=x86_64-unknown-linux-gnu
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python3 release/release.py fetch --target=aarch64-unknown-linux-gnu
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: archives
+          path: dist/*.tar.xz
+          if-no-files-found: error
+          compression-level: 0
+
+  # The image, from the draft's two archives: built for both platforms on this runner, nothing
+  # in it compiled or emulated, pushed untagged, and its amd64 manifest run.
+  container:
+    needs: fetch
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: archives
+          path: dist
+      - run: python3 release/release.py push
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - run: python3 release/release.py image-smoke
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER_DIGEST: ${{ steps.push.outputs.digest }}
+
+  # The pushed image's arm64 manifest, run on arm64 and held to the archive the release ships.
+  arm64-container-smoke:
+    needs: container
+    runs-on: ubuntu-24.04-arm
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: archives
+          path: dist
+      - run: python3 release/release.py image-smoke
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER_DIGEST: ${{ needs.container.outputs.digest }}
+
+  # The image's tags, then the Release: the publication is the one irreversible call, so it is
+  # last. A publication failing after the tags leaves them on an image whose release a re-run of
+  # this job publishes.
+  publish:
+    needs: [container, arm64-container-smoke]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 release/release.py tag-image
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CONTAINER_DIGEST: ${{ needs.container.outputs.digest }}
+      - run: python3 release/release.py publish
+        env:
+          GH_TOKEN: ${{ github.token }}

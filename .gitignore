@@ -1,7 +1,9 @@
 /target
-# release/build.sh's output.
+# release/release.py's output.
 /dist
 # The global gitignore excludes mise.toml; this repo pins its tools there, so it is committed.
 !/mise.toml
 # Agent worktrees.
 /.claude/worktrees/
+# The release script's tests.
+__pycache__/

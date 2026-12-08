@@ -31,14 +31,18 @@ cargo build [--release]
 cargo nextest run [<filter>]                 # the test runner
 cargo nextest run --test <target> <filter>
 cargo fmt && cargo clippy --all-targets
-mise run release-build                       # release/build.sh: the release into dist/, and its image
+mise run release-build                       # this host's release binary and archive into dist/
+mise run release-rehearse                    # the suite, release-build, and the image from the archive
 bin/contained <binary> ARGS…                 # run it under 8 GiB and 8 CPUs; reports time and memory
 mise run acceptance -- --daily DIR --scratch DIR [--coalesced DIR] [--month T:YYYY-MM]…
 ```
 
-The release is a glibc binary built in a pinned Debian image, plus a `distroless/cc` image
-(`docs/spec.md`, "Building and shipping"). CI (`.github/workflows/ci.yml`) runs fmt, clippy
-with `-D warnings` and nextest; a `v*` tag runs `release.yml`, which calls `release/build.sh`.
+The release is a glibc binary for x86-64 and arm64, built in a pinned Debian image, plus a
+two-platform `distroless/cc` image (`docs/spec.md`, "Building and shipping"). There is no CI on
+push. Releasing is pgdt's "build first, tag second": `release-build.yml`, dispatched for a
+commit, tests, builds and drafts; an annotated tag runs `release-publish.yml`, which pushes the
+image and publishes. Each workflow step is one line of `release/release.py` (tests:
+`python3 -m unittest discover -s release -t release`). `/release` prepares one.
 The acceptance script (`acceptance/run.py`) runs the release binary through `bin/contained`;
 it is never run in CI. Pass it absolute paths: mise runs tasks from the repo root.
 

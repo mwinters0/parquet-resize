@@ -396,17 +396,18 @@ objdump -T dist/parquet-resize-v*/parquet-resize | grep -o 'GLIBC_[0-9.]*' | sor
 skopeo inspect --format '{{.Digest}}' docker://docker.io/library/debian:trixie-slim   # current digest
 ```
 
-`release/build.sh` on the development machine: the first build compiled the release (fat LTO,
-one codegen unit) in 1 min 13 s inside the container; the binary is 2.0 MB, the `.tar.xz`
-674 KB. A rebuild with nothing changed takes seconds (podman's layer cache and the cargo cache
-mounts).
+The release build on the development machine (x86-64), on 2026-12-08: the release (fat LTO,
+one codegen unit) compiled in 52 s inside the container, with the cargo registry cached; the
+binary is 12.3 MB (symbols kept, Cargo's default, so a panic's backtrace names functions), the
+`.tar.xz` 2.9 MB. A rebuild with nothing changed takes seconds (podman's layer cache and the
+cargo cache mounts).
 
 ## SELinux and binaries mounted into containers
 
 On the development machine (Fedora, SELinux enforcing, rootless podman), a binary under the home
 directory mounted into a container without `--security-opt label=disable` dies with SIGSEGV
 (exit 139) before `main`: the container may not map the file executable. With the option it
-runs. `bin/contained` and `release/build.sh` pass it. Re-check: run
+runs. `bin/contained` and `release/release.py smoke` pass it. Re-check: run
 `podman run --rm -v <dist dir>:/opt/bin:ro <debian> /opt/bin/parquet-resize --version` with and
 without it.
 
