@@ -476,6 +476,25 @@ Re-check: `mise run acceptance -- --daily <daily copy> --coalesced <v1 tree> --s
 (paths in `CLAUDE.local.md`), with `--month`, `--rerun`, `--compression none` and `--extra`
 as in the table; the pipeline's figures are its `runs/*.log` lines `coalesced … rows into …`.
 
+## An output file is 10–100× larger decoded
+
+Read from the footers of the pipeline's coalesced `messages` months (zstd(15), ~150 MiB files),
+summing each file's chunks' `total_uncompressed_size` against `total_compressed_size`:
+
+| Month | Files | Decoded per file, min / median / max | Ratio per file, min–max | Month's ratio |
+|---|---|---|---|---|
+| 2026-10 | 27 | 3,328 / 4,008 / 6,307 MiB | 22–43× | 26.8× |
+| 2025-05 | 9 | 1,982 / 3,777 / 4,249 MiB | 9.4–27.8× | 23.2× |
+| 2022-09 | 5 | 2,412 / 4,102 / 4,632 MiB | 25.5–101.6× | 38.1× |
+
+So holding one output's rows decoded, as an Arrow table, takes about 4 GiB (more in Arrow
+memory, which is at least the plain size), and a fixed decoded size per file would give
+compressed sizes spread 2× within a month and 4× within 2022-09. That is why pass 1 parallelizes
+decode runs handed their compressed bytes, not decoded tables, and why files are planned on
+exact compressed sizes after encoding.
+Re-check: `duckdb -c "select file_name, sum(total_compressed_size), sum(total_uncompressed_size)
+from parquet_metadata('<month dir>/*.parquet') group by all"`.
+
 ## Pass 1 keeps one core busy
 
 CPU-seconds over wall time were 1.01–1.05 in every `messages` month but 2014-06 (2022-09:
