@@ -177,10 +177,6 @@ When an item is settled, delete it here and leave the spec saying what is.
   chunk isn't exercised. The tests need unprivileged user namespaces; CI enables them with a
   sysctl and requires the tests to run (`PARQUET_RESIZE_REQUIRE_TMPFS`), which hasn't run on
   GitHub yet. Elsewhere they skip with a message.
-- **`failures::a_disk_that_fills_while_writing_exits_5_and_leaves_nothing_behind` failed
-  intermittently**: 2 of the first 19 full-suite runs on 2026-12-07, then none in 77 more (40
-  of them the failures binary alone at 32 threads). Its failure output wasn't captured, so the
-  cause (most likely the pause, fill and resume timing under load) is unknown.
 - **The test hooks are gated on `debug_assertions`**, not a feature: a release profile that
   turned debug assertions on would carry them.
 - **Truncated statistics** can make the order check refuse inputs that tie within the truncated

@@ -586,7 +586,10 @@ const IN_NAMESPACE: &str = r#"
 set -u
 mount -t tmpfs -o size="$SIZE" tmpfs "$MNT" || exit 90
 mkdir "$MNT/out" "$MNT/staging" || exit 91
-"$@" >"$LOG.stdout" 2>"$LOG.stderr" &
+# Emptied before the run starts, not by its redirection: the wait below must never see an
+# earlier run's pause line before the shell has opened the file for this one.
+: >"$LOG.stdout"; : >"$LOG.stderr"
+"$@" >>"$LOG.stdout" 2>>"$LOG.stderr" &
 pid=$!
 if [ -n "$FILL" ]; then
     while ! grep -q 'test hook: paused at' "$LOG.stderr"; do

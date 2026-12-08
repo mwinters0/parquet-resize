@@ -365,7 +365,11 @@ mod tests {
             bytes,
         };
         check_free_space(&[need(1)]).unwrap();
-        let err = check_free_space(&[need(free / 2 + 1), need(free / 2 + 1)]).unwrap_err();
+        // Each need fits alone and the two together don't, with a wide margin: other tests
+        // create and delete files on the same filesystem while this one runs.
+        let each = free - free / 4;
+        check_free_space(&[need(each)]).unwrap();
+        let err = check_free_space(&[need(each), need(each)]).unwrap_err();
         assert_eq!(err.exit_code(), 5);
         assert!(err.to_string().contains("out of space"), "{err}");
     }
