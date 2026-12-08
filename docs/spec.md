@@ -381,10 +381,13 @@ groups and the options, never on which runs are staged beside it. For each run:
   within one input; a resize run may span several), checks each is the size, row-group count and
   row counts planned (or refuses, exit 3), reads the run's compressed bytes into memory (its row
   groups' column chunks, by the byte ranges their footer gives, and for a codec change the bloom
-  filters it carries), and closes the input. Runs are read in data order, one after another, so
-  the inputs are read sequentially and at most one is open. A run too large to hold its
-  compressed bytes beside its decoding (see "Memory and threads") is instead staged alone, on
-  the reader thread, once no other run is in flight, read from its input as it is decoded;
+  filters it carries), and closes the input. It then walks the page headers of the run's chunks
+  in those bytes for the run's exact largest pages, which plan its memory (see "Memory and
+  threads"); a header that is corrupt, or claims a page past its chunk's end, refuses the run
+  (exit 3). Runs are read in data order, one after another, so the inputs are read sequentially
+  and at most one is open. A run too large to hold its compressed bytes beside its decoding
+  (see "Memory and threads") is instead staged alone, on the reader thread, once no other run is
+  in flight, read from its input as it is decoded;
 - a worker decodes the run's row groups in order with the Arrow reader, from those bytes, in
   batches sized in bytes (see "Memory and threads"). A read outside the bytes read into memory
   is an error (exit 3), never a read of the file. Rows are never reordered;
@@ -546,7 +549,18 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
     `uncompressed_page_size` among them, dictionary page included. That is sound, costs nothing
     for ordinary chunks, and reads headers only for the few chunks large against the budget,
     moving forward through each one (on an HDD, a short seek per page). `plan` does the same,
-    with the budget it reports, and the manifest's `max_page_uncompressed` is that bound.
+    with the budget it reports, and the manifest's `max_page_uncompressed` is that bound, as is
+    what the page check above refuses.
+  - **A run's pages.** Pass 1 plans a decode run's memory by its exact pages instead, once it
+    has read the run's bytes into memory (see "Threads"): it walks the page headers of every
+    chunk of the run there, as above but in memory (linear in the pages, and no I/O), and each
+    chunk's largest page is the largest `uncompressed_page_size` among them, dictionary page
+    included. That is what decoding holds. A chunk's bound is its `total_uncompressed_size`
+    wherever its headers weren't read for planning, and arrow-rs cuts pages at 1 MiB, so for
+    ordinary data the exact page is a small fraction of the bound, and with `5P` in a run's
+    plan, the bounds alone would let far fewer runs be staged at once. A run staged alone
+    without being read into memory first is planned by its bounds; the bound's own rule above
+    keeps those from cutting its batch where its pages wouldn't.
 - **Decode batches** are sized in bytes: a row group's rows per batch are the batch target `S`
   (below) over its decoded bytes per row, at least one row and at most the row group. A chunk's
   decoded bytes are estimated as its values × their Arrow width (16 for a byte array's offset
@@ -566,13 +580,31 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   quota, each on a worker thread of its own. One column can hold nearly all of a row's bytes
   (`findings.md`, "Pass 1 keeps one core busy"), so columns alone leave the other cores idle;
   runs are what pgdt's parallel row-group writers parallelize too. The reader thread (see
-  "Re-encoding") admits runs in data order: the next run starts once a worker is free and its
-  planned memory (below), plus its compressed bytes, fits within the budget beside what the
-  runs in flight were admitted with; a run that fits only alone waits until no other run is in
-  flight. Its column chunks' bytes are known from the footers read at the start; the bloom
-  filters a codec change carries are measured from the input's footer once it is opened, and if
-  they make the run no longer fit, the reader waits again, with the input open, before reading
-  it. A run holds what it was admitted with until it is staged and checked. Within a run,
+  "Re-encoding") admits runs in data order, each in two steps, since a run's exact pages, which
+  plan its memory (below), are known only once its bytes are read:
+  1. it waits until a worker is free and the least the run can be planned to hold, plus its
+     compressed bytes, fits within the budget beside what the runs in flight were admitted
+     with; then it reads the run's bytes into memory. The least is what holds whatever the
+     run's pages: its writers with every page empty (`n·H` with no page), its bloom filters
+     (`B`), and the batch and threads it is planned with by its pages' bounds (`2S + T·2 MiB`),
+     which smaller pages only raise. Its column chunks' bytes are known from the footers read
+     at the start; the bloom filters a codec change carries are measured from the input's
+     footer once it is opened, and if they make the run no longer fit, the reader waits again,
+     with the input open, before reading it;
+  2. it walks the page headers of the run's chunks in those bytes (see "The page bound"),
+     plans the run's memory with its exact largest pages, and waits again, holding the bytes,
+     until that planned memory plus the bytes fits beside the runs in flight.
+
+  Both steps count the bytes against the budget from before they are read, and every wait ends
+  once no other run is in flight, if not before: runs in flight only finish while the reader
+  waits, so it can't wait forever. A run whose bytes don't fit beside the least it can be
+  planned to hold, even alone, waits until no other run is in flight and is staged alone,
+  read from its input as it is decoded, planned by its pages' bounds: walking its headers in
+  the file would read it twice over. One whose bytes fit there but not, once read, beside its
+  exact plan drops them, waits likewise, and is staged alone the same way, planned by its
+  exact pages, which it already has; it reads its input again to do so. A run holds what it
+  was admitted with, its planned memory and its bytes, until it is staged and checked, and
+  progress reports that plan. Within a run,
   columns are encoded in parallel too (the public `ArrowColumnWriter` API): each batch's leaf
   columns, and its top-level columns for the value hash, are tasks that up to T scoped threads
   take in turn; closing a row group's column writers is parallel too.
@@ -588,7 +620,8 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   reader before a worker writes to them, so however pass 1 ends none is left. Workers write
   their staging and spill files at once, so writes to `--staging-dir` interleave; pass 2 runs
   on one thread, and writes outputs in order. For each decode run, with `P` its largest page
-  bound and `n` the leaf columns:
+  (exact, or its pages' bound for a run staged alone without being read; see "The page
+  bound") and `n` the leaf columns:
   - decoding holds `3P`, and the encoder of that page's column may hold its value again,
     encoded and compressed: `2P` more;
   - each leaf column's writer holds, for its row group, a page being filled, a dictionary, its
@@ -605,7 +638,7 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
       values is written unsplit while 20,000 values fit the limit; any other is split by its
       values' sizes into windows of at most twice the values that fit, so at most twice the
       limit and two values. A value is at most its width, or, for a byte array, the column's
-      page bound;
+      largest page in the run (exact, or its bound, as `P` is);
     - the column's values in one output row group (a source row group's for a codec change,
       the run's for a resize run): 9/8 of their plain size, plus 9 bytes a value where
       `DELTA_BYTE_ARRAY` may be written, where the footers bound the plain size (a fixed-width
@@ -628,8 +661,10 @@ Production for the first workload is an 8 GiB container on a node with an HDD.
   A run's planned memory is `5P + n·H + B + 2S + T·2 MiB`, and admission counts it plus the
   run's compressed bytes. `S` and `T` are computed against the whole budget, never the share
   the runs in flight leave, so a run's batches, and with them its bytes, are the same however
-  many runs are staged beside it. The codec states don't depend on T; the threads themselves
-  cost little.
+  many runs are staged beside it. A run's exact pages are no larger than their bounds, so
+  planned by them it has at least the batch its bounds give it; where the budget holds a full
+  batch for its pages, it has one whichever way it is planned, and its bytes don't depend on
+  the memory limit. The codec states don't depend on T; the threads themselves cost little.
 - **Footers** are small: 1.7 MB for a month of 879 row groups (`findings.md`). Planning keeps
   only what it needs per row group (sizes, sort-column statistics, and per chunk its codec,
   page bound and writer settings). Each input's full footer and page index is read again when
@@ -915,9 +950,10 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
      variable's name. Tests that need them are ignored under `--release`.
    - **Decode runs at once** (`tests/parallel.rs`), through the built binary: runs held in
      flight together write the bytes one run at a time writes; a budget that holds one run
-     admits one at a time, with the same plans and bytes; a run that fails while others are in
-     flight is the error reported (the earliest in data order, when two do); and a panic or
-     a signal stops every run in flight. Each leaves nothing behind.
+     admits one at a time, with the same plans and bytes; runs whose chunks' sizes would admit
+     one at a time are admitted two at a time by their exact pages; a run that fails while
+     others are in flight is the error reported (the earliest in data order, when two do); and
+     a panic or a signal stops every run in flight. Each leaves nothing behind.
 3. **Acceptance on real data.** A `uv` script (`acceptance/run.py`, PEP 723: Python, pyarrow
    and duckdb pinned) runs the tool inside a memory-limited container, through this repo's own
    wrapper, a reduced copy of the pipeline's. It runs over a reflink copy of the pipeline's

@@ -1,8 +1,9 @@
 //! Pass 1 staging several decode runs at once (`docs/spec.md`, "Re-encoding", "Pass 1", and
 //! "Memory and threads", "Threads"), through the built binary: runs overlap, and the outputs
 //! are the bytes one run at a time writes; a memory limit that holds one run at a time admits
-//! one at a time; a run's failure while others are in flight is the error reported, and a
-//! panic or a signal stops them all, each leaving nothing behind.
+//! one at a time; runs are admitted by their pages' exact sizes, not their chunks' planning
+//! bounds; a run's failure while others are in flight is the error reported, and a panic or a
+//! signal stops them all, each leaving nothing behind.
 //!
 //! The binary's test hooks (`src/test_hooks.rs`) hold every run in flight at its first batch
 //! (`pause=pass1`) until the test lets them go, report the most runs in flight
@@ -14,7 +15,9 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-use common::{BIN, Fixture, HOOKS, Running, ascending, events, events_file, leaf};
+use common::{BIN, Fixture, HOOKS, Running, ascending, events, events_file, leaf, with_bodies};
+use parquet::basic::Compression;
+use parquet::file::reader::{FileReader, SerializedFileReader};
 use parquet_resize::limits::Limits;
 
 /// Four sorted inputs of two row groups of 1,000 rows each, uncompressed: with `--compression
@@ -206,6 +209,116 @@ fn a_budget_that_holds_one_run_admits_one_at_a_time() {
     );
     assert_eq!(planned(&err), roomy_planned, "the runs' plans changed");
     assert!(contents(&tight) == contents(&roomy), "the outputs differ");
+}
+
+/// Three sorted inputs of one row group of 4,000 rows each, compressed with lz4_raw, whose
+/// `body` chunk holds 16 MiB of 4 KiB values in pages of about 1 MiB: with `--compression
+/// snappy`, three decode runs whose chunks' sizes bound their pages far above their largest.
+fn small_page_inputs(fx: &Fixture) -> Vec<PathBuf> {
+    (0..3i64)
+        .map(|i| {
+            let first = i * 4000;
+            let batch = events(&(first..first + 4000).collect::<Vec<_>>(), first);
+            let bodies = (first..first + 4000)
+                .map(|k| Some(format!("{k:05}").repeat(819)))
+                .collect();
+            let file = events_file()
+                .sorting(ascending(&[leaf::TS]))
+                .compression(Compression::LZ4_RAW)
+                .row_group(with_bodies(&batch, bodies));
+            fx.write(&format!("in{i}.parquet"), file)
+        })
+        .collect()
+}
+
+/// The largest chunk of `path`, uncompressed, and its largest page, by the parquet crate's own
+/// page reader (each page decompressed to its `uncompressed_page_size`).
+fn chunk_and_page(path: &Path) -> (u64, u64) {
+    let reader = SerializedFileReader::new(std::fs::File::open(path).unwrap()).unwrap();
+    let (mut chunk, mut page) = (0, 0);
+    for r in 0..reader.num_row_groups() {
+        let rg = reader.get_row_group(r).unwrap();
+        for c in 0..rg.num_columns() {
+            chunk = chunk.max(rg.metadata().column(c).uncompressed_size() as u64);
+            let mut pages = rg.get_column_page_reader(c).unwrap();
+            while let Some(p) = pages.get_next_page().unwrap() {
+                page = page.max(p.buffer().len() as u64);
+            }
+        }
+    }
+    (chunk, page)
+}
+
+#[test]
+#[cfg_attr(
+    not(debug_assertions),
+    ignore = "needs the test hooks of a debug build"
+)]
+fn runs_are_admitted_by_their_largest_pages_not_their_chunks_sizes() {
+    use parquet_resize::normalize::settings::codec_memory;
+    use parquet_resize::normalize::{BATCH_MAX, spill::SPILL_BUFFER};
+    let fx = Fixture::new();
+    let inputs = small_page_inputs(&fx);
+    let sizes: Vec<(u64, u64)> = inputs.iter().map(|p| chunk_and_page(p)).collect();
+    let chunk = sizes.iter().map(|&(c, _)| c).min().unwrap();
+    let page = sizes.iter().map(|&(_, p)| p).max().unwrap();
+    assert!(chunk > 15 << 20 && page < 2 << 20, "{sizes:?}");
+
+    // A budget that holds five times a whole chunk beside the column writers (every codec
+    // state at its largest) and a full batch, so planning bounds no page by its headers: each
+    // chunk's bound is its size. With those bounds, each run plans `5 × chunk + n·H + 2S +
+    // T·2 MiB`, and two don't fit; with its exact largest page, about 1 MiB, two do.
+    let leaves = 6;
+    let writers =
+        leaves * ((2 << 20) + SPILL_BUFFER as u64 + codec_memory(Compression::SNAPPY, u64::MAX));
+    let wanted = 5 * chunk + writers + 4 * BATCH_MAX + (8 << 20);
+    // Above 640 MiB the budget is 80% of the limit less 256 MiB.
+    let limit = (wanted + (256 << 20)).div_ceil(80) * 100;
+    let budget = Limits::discover(Some(limit), Some(4))
+        .unwrap()
+        .memory_budget;
+    assert!((wanted..wanted + (1 << 20)).contains(&budget), "{budget}");
+    let limit = limit.to_string();
+
+    let (two, staging) = dirs(&fx, "two");
+    let extra = ["--threads", "4", "--memory-limit", &limit];
+    // Two runs are held at their first batch at once.
+    let (running, resume) = paused(&fx, &args(&two, &staging, &extra, &inputs), "in-flight", 2);
+    std::fs::write(&resume, b"").unwrap();
+    let (status, err) = running.finish();
+    assert_eq!(status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("test hook: at most 2 decode run(s) in flight"),
+        "{err}"
+    );
+    assert!(std::fs::read_dir(&staging).unwrap().next().is_none());
+    let planned = planned(&err);
+    assert_eq!(planned.len(), 3, "{err}");
+    for &(r, exact) in &planned {
+        // The plan each run reports is its exact page's. Its chunks' bounds would have planned
+        // `5 × (chunk − page)` more (the batch and threads are full either way, and a snappy
+        // writer's state doesn't depend on its pages), and two such runs don't fit.
+        assert!(2 * exact < budget, "run {r}: {exact} of {budget}");
+        assert!(
+            2 * (exact + 5 * (chunk - page)) > budget,
+            "run {r}: {exact}"
+        );
+    }
+
+    let (one, staging) = dirs(&fx, "one");
+    let extra = ["--threads", "1", "--memory-limit", &limit];
+    let alone = run(&args(&one, &staging, &extra, &inputs));
+    let err = String::from_utf8_lossy(&alone.stderr);
+    assert_eq!(alone.status.code(), Some(0), "{err}");
+    // The manifest reports the planning bound, the chunk's size.
+    let manifest: serde_json::Value = serde_json::from_slice(&alone.stdout).unwrap();
+    let reported = manifest["outputs"][0]["max_page_uncompressed"]
+        .as_u64()
+        .unwrap();
+    assert!(reported >= chunk, "{reported} of {chunk}");
+    let outputs = contents(&one);
+    assert!(!outputs.is_empty());
+    assert!(contents(&two) == outputs, "the outputs differ");
 }
 
 /// The inputs' bytes.

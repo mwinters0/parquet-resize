@@ -7,16 +7,20 @@
 //! [`check_pages`] a page the memory budget can't decode.
 //!
 //! [`normalize`] then stages the plan's decode runs, several at once. The calling thread is the
-//! reader: it goes through the runs in data order, works out each one's [`RunBudget`] against
-//! the whole budget, and admits it once a worker is free (at most `--threads` or the CPU quota
-//! in flight) and its planned memory plus its compressed bytes fit in the budget beside those
-//! of the runs in flight. To admit a run, it opens the run's inputs one at a time, in order,
-//! checks each is as planned, reads the run's column chunks (and the bloom filters a codec
-//! change carries) into memory ([`ranges`]), closes the input, creates the run's staging file,
-//! and hands the bytes to a worker thread. So only this thread reads inputs, in order, with at
-//! most one open. A run whose planned memory plus compressed bytes exceed the budget is staged
-//! alone, on the reader thread, once nothing else is in flight, read from its input as it is
-//! decoded.
+//! reader: it goes through the runs in data order and admits each in two steps, with at most
+//! `--threads` or the CPU quota in flight. Once a worker is free and the least the run can be
+//! planned to hold, plus its compressed bytes, fits in the budget beside what the runs in
+//! flight were admitted with, it opens the run's inputs one at a time, in order, checks
+//! each is as planned, reads the run's column chunks (and the bloom filters a codec change
+//! carries) into memory ([`ranges`]), and closes the input. Then it walks the chunks' page
+//! headers in memory ([`crate::pages::largest_page_in`]), works out the run's [`RunBudget`]
+//! from its exact largest pages against the whole budget, waits, holding the bytes, until that
+//! plan plus the bytes fits, creates the run's staging file, and hands the bytes to a worker
+//! thread. So only this thread reads inputs, in order, with at most one open. A run whose
+//! bytes don't fit beside the least it can be planned to hold, or, once read, beside its exact
+//! plan, is staged alone, on the reader thread, once nothing else is in flight, read from its
+//! input as it is decoded: with its budget from its pages' planning bounds if it was never
+//! read, from its exact pages if it was.
 //!
 //! A run is staged the same way wherever its bytes come from: its row groups are decoded in
 //! order with the Arrow reader, in batches sized in bytes, and handed to a [`StagingWriter`],
@@ -253,7 +257,8 @@ pub fn staging_bytes(inputs: &Inputs, classification: &Classification, options: 
 /// How a decode run spends the memory budget (`docs/spec.md`, "Memory and threads").
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RunBudget {
-    /// The largest page bound among the run's chunks: `P`.
+    /// The largest page among the run's chunks, as the [`RunPages`] it was worked out with
+    /// give it: `P`.
     pub largest_page: u64,
     /// What the column writers hold for their row group, summed over the leaf columns: `n·H`.
     pub writers: u64,
@@ -275,10 +280,27 @@ const PER_THREAD: u64 = 2 * DEFAULT_PAGE_SIZE as u64;
 const WRITER_BUFFERS: u64 =
     DEFAULT_PAGE_SIZE as u64 + DEFAULT_DICTIONARY_PAGE_SIZE_LIMIT as u64 + SPILL_BUFFER as u64;
 
-/// How decode run `run` spends `limits`, with `blooms` the bytes its writers' bloom filters may
-/// hold ([`ResizeSetup::bloom_memory`]):
-/// - decoding holds `3P`, with `P` the run's largest page bound, and the encoder of the column
-///   that page is in may hold the value again, encoded and compressed: `2P` more;
+/// Each of a decode run's chunks' largest uncompressed page, or a bound on it: per row group of
+/// the run, in order, per leaf column. [`page_bounds`] gives the planning bounds; pass 1 walks
+/// the page headers of a run read into memory for the exact sizes ([`crate::pages`]).
+pub type RunPages = Vec<Vec<u64>>;
+
+/// The planning bounds on the pages of decode run `run`'s chunks
+/// ([`crate::footers::ChunkSummary::max_page`]).
+pub fn page_bounds(inputs: &Inputs, run: &DecodeRun) -> RunPages {
+    run.row_groups
+        .iter()
+        .map(|&id| {
+            let rg = inputs.row_group(id);
+            rg.chunks.iter().map(|c| c.max_page).collect()
+        })
+        .collect()
+}
+
+/// How decode run `run` spends `limits`, with `pages` its chunks' largest pages and `blooms`
+/// the bytes its writers' bloom filters may hold ([`ResizeSetup::bloom_memory`]):
+/// - decoding holds `3P`, with `P` the run's largest page, and the encoder of the column that
+///   page is in may hold the value again, encoded and compressed: `2P` more;
 /// - each leaf column `c`'s writer holds, for its row group, a page being filled, a
 ///   dictionary, a spill buffer and its codec's state:
 ///   `H_c = page limit + dictionary page limit + spill buffer + codec_c`, with `codec_c` its
@@ -294,6 +316,7 @@ pub fn run_budget(
     options: &Options,
     limits: &Limits,
     blooms: u64,
+    pages: &RunPages,
 ) -> RunBudget {
     let requested = options.compression.map(|c| c.codec);
     let rgs: Vec<&RowGroupSummary> = run
@@ -301,11 +324,11 @@ pub fn run_budget(
         .iter()
         .map(|&id| inputs.row_group(id))
         .collect();
-    let largest_page = rgs.iter().map(|rg| page_bound(rg)).max().unwrap_or(0);
+    let largest_page = pages.iter().flatten().copied().max().unwrap_or(0);
     let leaves = inputs.file_level.schema.num_columns();
     let writers = (0..leaves)
         .map(|c| {
-            let largest = column_pages(inputs, run, c).largest();
+            let largest = column_pages(inputs, run, c, pages).largest();
             let codec = rgs
                 .iter()
                 .filter_map(|rg| output_codec(rg.chunks[c].codec, requested).ok())
@@ -337,10 +360,10 @@ pub fn run_budget(
 }
 
 /// What bounds the pages leaf column `c`'s writer compresses in decode run `run`
-/// ([`ColumnPages::largest`]), from the run's chunks of the column. A codec change writes one
-/// row group per source row group, so its row groups hold one source chunk's values; a resize
-/// run's may hold all of the run's.
-pub fn column_pages(inputs: &Inputs, run: &DecodeRun, c: usize) -> ColumnPages {
+/// ([`ColumnPages::largest`]), from the run's chunks of the column, whose largest pages are
+/// `pages`' ([`RunPages`]). A codec change writes one row group per source row group, so its
+/// row groups hold one source chunk's values; a resize run's may hold all of the run's.
+pub fn column_pages(inputs: &Inputs, run: &DecodeRun, c: usize, pages: &RunPages) -> ColumnPages {
     use parquet::basic::Type as PhysicalType;
     let descr = inputs.file_level.schema.column(c);
     let v1 = writer_version(inputs, &run.row_groups) == WriterVersion::PARQUET_1_0;
@@ -356,7 +379,7 @@ pub fn column_pages(inputs: &Inputs, run: &DecodeRun, c: usize) -> ColumnPages {
             a.max(b)
         }
     };
-    let mut pages = ColumnPages {
+    let mut column = ColumnPages {
         physical: descr.physical_type(),
         type_length: descr.type_length(),
         def_bits: bit_width(descr.max_def_level()),
@@ -367,20 +390,20 @@ pub fn column_pages(inputs: &Inputs, run: &DecodeRun, c: usize) -> ColumnPages {
         plain_bytes: Some(0),
         delta_byte_array: false,
     };
-    for &id in &run.row_groups {
+    for (k, &id) in run.row_groups.iter().enumerate() {
         let chunk = &inputs.row_group(id).chunks[c];
-        pages.page_bound = pages.page_bound.max(chunk.max_page);
-        pages.values = combine(pages.values, chunk.values);
-        pages.plain_bytes = pages
+        column.page_bound = column.page_bound.max(pages[k][c]);
+        column.values = combine(column.values, chunk.values);
+        column.plain_bytes = column
             .plain_bytes
             .zip(chunk.plain_bytes_bound.then_some(chunk.plain_bytes))
             .map(|(a, b)| combine(a, b));
-        pages.delta_byte_array |= match chunk.settings.encoding {
+        column.delta_byte_array |= match chunk.settings.encoding {
             Some(e) => e == parquet::basic::Encoding::DELTA_BYTE_ARRAY,
             None => byte_type && !v1,
         };
     }
-    pages
+    column
 }
 
 /// The bits a level of at most `max` takes.
@@ -392,9 +415,11 @@ fn bit_width(max: i16) -> u32 {
 /// columns, must have its page headers read for its largest page, rather than be bounded by its
 /// size (`docs/spec.md`, "Memory and threads"): when its size, times three, exceeds `budget`,
 /// so the run could be refused for a page it doesn't have; or when a decode run whose largest
-/// page bound is that size could not have a full batch where one with a small page could. A
-/// batch cut down for a bound the pages don't reach would make outputs depend on the memory
-/// limit. `codec` is `--compression`'s, or `None`.
+/// page bound is that size could not have a full batch where one with a small page could. Pass
+/// 1 budgets a run by its exact pages once it has read the run into memory, but a run it stages
+/// alone without reading it first is budgeted by these bounds, and a batch cut down for a bound
+/// the pages don't reach would make its outputs depend on the memory limit. `codec` is
+/// `--compression`'s, or `None`.
 ///
 /// The second test brackets [`run_budget`]'s `n·H`, which depends on each column's page
 /// bounds and so on the run: a run with small pages could have a full batch if its writers
@@ -787,18 +812,31 @@ impl Flight<'_, '_> {
 /// read as it is decoded.
 struct Admitted {
     setup: Option<ResizeSetup>,
+    /// Its budget: from its pages' exact sizes if its bytes were read into memory, from their
+    /// planning bounds if they never were.
     budget: RunBudget,
     source: RunInputs,
-    /// The memory it is admitted with: its planned memory and its compressed bytes.
+    /// The memory it is admitted with: its planned memory and its bytes read into memory.
     need: u64,
 }
 
-/// Admits decode run `run`, on the reader thread: works out its budget, waits in `flight`
-/// until it may start, opens its inputs one at a time and checks each, and reads its bytes into
-/// memory. A run too large to hold its bytes beside its decoding (its planned memory and
-/// compressed bytes over the budget) waits until nothing else is in flight instead, and keeps
-/// its first input open, to be read as the run is decoded. `None` if pass 1 stops while it
-/// waits.
+/// Admits decode run `run`, on the reader thread, in two steps (`docs/spec.md`, "Memory and
+/// threads", "Threads"):
+/// 1. it waits in `flight` until a worker is free and the least the run can be planned to hold
+///    ([`least_planned`]), plus its compressed bytes, fits beside the runs in flight; then it
+///    opens the run's inputs one at a time, checks each, and reads its bytes into memory. The
+///    bloom filters a codec change carries are measured once its input is open, and if they
+///    make it no longer fit, it waits again before reading;
+/// 2. it walks the page headers of the run's chunks in those bytes, works out the run's budget
+///    from its exact pages, and waits again, holding the bytes, until that budget's planned
+///    memory plus the bytes fit.
+///
+/// Every wait ends once nothing else is in flight, if not before. A run whose bytes can't be
+/// held beside the least it can be planned to hold waits until nothing else is in flight
+/// instead, and is staged alone with its budget from its pages' planning bounds, read from its
+/// input as it is decoded: it keeps its first input open. One that, once read, can't hold its
+/// bytes beside its exact plan drops them, waits likewise, and is staged alone the same way
+/// with its exact budget, its first input opened again. `None` if pass 1 stops while it waits.
 fn admit(
     inputs: &Inputs,
     run: &DecodeRun,
@@ -811,15 +849,22 @@ fn admit(
         DecodeKind::Recompress => None,
     };
     let blooms = setup.as_ref().map_or(0, |s| s.bloom_memory);
-    let budget = run_budget(inputs, run, options, limits, blooms);
+    let bound = run_budget(
+        inputs,
+        run,
+        options,
+        limits,
+        blooms,
+        &page_bounds(inputs, run),
+    );
+    let least = least_planned(inputs, run, options, limits, blooms, &bound);
     // Its column chunks, as the footers summarize them.
-    let chunks = run
+    let mut held = run
         .row_groups
         .iter()
         .map(|&id| inputs.row_group(id).compressed_bytes)
         .fold(0u64, u64::saturating_add);
-    let mut need = budget.planned.saturating_add(chunks);
-    if !flight.wait(need) {
+    if !flight.wait(least.saturating_add(held)) {
         return Ok(None);
     }
     let mut parts = run.row_groups.chunk_by(|a, b| a.input == b.input);
@@ -829,22 +874,22 @@ fn admit(
     let first_ranges = run_ranges(inputs, part, &first, carries)?;
     if carries {
         // The bloom filters it carries, which only the input's own footer measures.
-        let held = first_ranges
+        let ranges = first_ranges
             .iter()
             .fold(0u64, |sum, r| sum.saturating_add(r.end - r.start));
-        if held > chunks {
-            need = budget.planned.saturating_add(held);
-            if !flight.wait(need) {
+        if ranges > held {
+            held = ranges;
+            if !flight.wait(least.saturating_add(held)) {
                 return Ok(None);
             }
         }
     }
-    if need > limits.memory_budget {
+    if least.saturating_add(held) > limits.memory_budget {
         return Ok(Some(Admitted {
             setup,
-            budget,
+            budget: bound,
             source: RunInputs::Streaming(Some(first)),
-            need,
+            need: bound.planned.saturating_add(held),
         }));
     }
     let mut loaded = VecDeque::new();
@@ -854,12 +899,101 @@ fn admit(
         let ranges = run_ranges(inputs, part, &open, false)?;
         loaded.push_back(open.into_memory(inputs, &ranges, flight.pass)?);
     }
+    let pages = exact_pages(inputs, run, &loaded)?;
+    let budget = run_budget(inputs, run, options, limits, blooms, &pages);
+    let need = budget.planned.saturating_add(held);
+    let source = if need > limits.memory_budget {
+        drop(loaded);
+        if !flight.wait(need) {
+            return Ok(None);
+        }
+        RunInputs::Streaming(Some(OpenInput::open(inputs, run.row_groups[0].input)?))
+    } else {
+        if !flight.wait(need) {
+            return Ok(None);
+        }
+        RunInputs::Loaded(loaded)
+    };
     Ok(Some(Admitted {
         setup,
         budget,
-        source: RunInputs::Loaded(loaded),
+        source,
         need,
     }))
+}
+
+/// The least decode run `run` can be planned to hold, whatever its pages are, `bound` being its
+/// budget from its pages' planning bounds: its writers with every page empty, its bloom
+/// filters, and `bound`'s batch and threads. [`run_budget`]'s `5P` and `n·H` grow with the
+/// pages, and its batch and threads shrink, so smaller pages than the bounds have as much of
+/// these at least.
+fn least_planned(
+    inputs: &Inputs,
+    run: &DecodeRun,
+    options: &Options,
+    limits: &Limits,
+    blooms: u64,
+    bound: &RunBudget,
+) -> u64 {
+    let leaves = inputs.file_level.schema.num_columns();
+    let empty = vec![vec![0; leaves]; run.row_groups.len()];
+    run_budget(inputs, run, options, limits, blooms, &empty)
+        .writers
+        .saturating_add(blooms)
+        .saturating_add(2 * bound.batch_bytes)
+        .saturating_add(PER_THREAD.saturating_mul(bound.threads as u64))
+}
+
+/// The largest page of each of decode run `run`'s chunks, from their page headers, walked in
+/// the bytes `loaded` holds ([`crate::pages::largest_page_in`]). Refuses (exit 3) a chunk
+/// whose headers are corrupt or whose pages don't fill it exactly.
+fn exact_pages(inputs: &Inputs, run: &DecodeRun, loaded: &VecDeque<OpenInput>) -> Result<RunPages> {
+    run.row_groups
+        .iter()
+        .map(|&id| {
+            let open = loaded
+                .iter()
+                .find(|o| o.index == id.input)
+                .expect("every input a run spans is read");
+            let InputBytes::Memory(bytes) = &open.bytes else {
+                unreachable!("an input read into memory")
+            };
+            let rg = open.metadata.metadata().row_group(id.row_group);
+            rg.columns()
+                .iter()
+                .enumerate()
+                .map(|(c, column)| {
+                    let (start, len) = column.byte_range();
+                    let chunk = usize::try_from(len)
+                        .ok()
+                        .and_then(|len| bytes.get_bytes(start, len).ok())
+                        .expect("a run's chunks are read into memory");
+                    crate::pages::largest_page_in(&chunk, start)
+                        .map(|walk| walk.largest)
+                        .map_err(|e| page_error(inputs, id, c, e))
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The error for the page headers of column `c` of row group `id` that can't be walked.
+fn page_error(inputs: &Inputs, id: RowGroupId, c: usize, e: crate::pages::PageError) -> Error {
+    let input = &inputs.files[id.input];
+    let at = format!(
+        "input {} ({}), row group {}, column `{}`",
+        id.input,
+        input.path.display(),
+        id.row_group,
+        inputs.file_level.schema.column(c).path().string()
+    );
+    match e {
+        crate::pages::PageError::Io(error) => Error::Io {
+            context: format!("{at}: can't read its page headers"),
+            error,
+        },
+        crate::pages::PageError::Corrupt(why) => Error::Refused(format!("{at}: {why}")),
+    }
 }
 
 /// The byte ranges of input `open` that a run decodes, `part` being the run's row groups in

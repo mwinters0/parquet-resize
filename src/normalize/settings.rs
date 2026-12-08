@@ -240,8 +240,9 @@ pub struct ColumnPages {
     pub rep_bits: u32,
     /// Whether its pages are data pages v1, which compress the levels with the values.
     pub v1: bool,
-    /// The largest page bound among the run's chunks of the column: no value is larger, since
-    /// a value lies within one page of its source.
+    /// The largest page among the run's chunks of the column, or a bound on it
+    /// ([`crate::normalize::RunPages`]): no value is larger, since a value lies within one page
+    /// of its source.
     pub page_bound: u64,
     /// The most values (levels) of the column one output row group can hold: a source row
     /// group's for a codec change, the run's for a resize run.

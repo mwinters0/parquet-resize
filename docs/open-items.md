@@ -130,13 +130,23 @@ When an item is settled, delete it here and leave the spec saying what is.
 - **Byte-identical outputs across memory limits only while the budget holds a full 64 MiB
   batch**: arrow-rs cuts pages every 20,000 values counted from each write call, so page
   boundaries depend on batch boundaries (findings).
-- **Which chunks' page headers are read** (spec "Memory and threads"): those three times
-  over the budget, and those whose size as the page bound could cut their run's batch. The
-  second test brackets `n·H`, every codec state at its smallest for "a small page leaves a full
-  batch" and at its level's largest for "this size cuts it", with the chunk's own output codec
-  for every column, so it reads headers in some cases where they change nothing. It leaves out
-  the bloom term, which is known only once a resize run is planned, so a resize run with large
-  bloom filters can still get a batch cut by a loose bound.
+- **Which chunks' page headers are read for planning** (spec "Memory and threads"): those
+  three times over the budget, and those whose size as the page bound could cut their run's
+  batch. Pass 1 plans every run it reads into memory by its exact pages, so these bounds plan
+  only the page check, the manifest's `max_page_uncompressed`, and runs staged alone without
+  being read. The second test brackets `n·H`, every codec state at its smallest for "a small
+  page leaves a full batch" and at its level's largest for "this size cuts it", with the
+  chunk's own output codec for every column, so it reads headers in some cases where they
+  change nothing. It leaves out the bloom term, which is known only once a resize run is
+  planned, so a resize run with large bloom filters staged alone unread can still get a batch
+  cut by a loose bound.
+- **Admission in two steps** (spec "Threads"): the reader reads a run's bytes once they fit
+  beside the least the run can be planned to hold, then plans it by its exact pages and waits
+  for that. A run whose bytes fit beside that least but not beside its exact plan (a giant
+  page with many compressed bytes) drops them and reads its input again as it is staged
+  alone, so it is read twice. A run whose bytes don't fit beside the least is planned by its
+  bounds rather than have its headers walked in the file, which for a run too large for memory
+  would be a second pass over it. Neither path has been met on real data.
 
 ## Known gaps and untested paths
 

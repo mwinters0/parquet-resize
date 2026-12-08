@@ -528,6 +528,90 @@ fn a_page_too_large_for_the_budget_is_refused_before_anything_is_written() {
 }
 
 #[test]
+fn a_run_too_large_to_hold_its_bytes_once_read_is_staged_alone_from_its_input() {
+    let fx = Fixture::new();
+    let a = fx.write(
+        "a.parquet",
+        sorted()
+            .compression(Compression::SNAPPY)
+            .row_group(events(&ts(0, 50), 0)),
+    );
+    // b's 24 MiB value is its page, and its chunk's size bounds it closely; snappy shrinks it
+    // to about a MiB.
+    let batch = events(&ts(50, 100), 50);
+    let bodies = (0..50)
+        .map(|i| {
+            Some(if i == 20 {
+                "v".repeat(24 << 20)
+            } else {
+                format!("body {i}")
+            })
+        })
+        .collect();
+    let b = fx.write(
+        "b.parquet",
+        sorted()
+            .compression(Compression::SNAPPY)
+            .row_group(with_bodies(&batch, bodies)),
+    );
+    let c = fx.write(
+        "c.parquet",
+        sorted()
+            .compression(Compression::SNAPPY)
+            .row_group(events(&ts(100, 150), 100)),
+    );
+    let inputs = [a, b, c];
+    // At 480 MiB the budget is 96 MiB: it decodes b's page (3 × 24 MiB), and holds b's bytes
+    // beside the least a run can be planned to hold (its writers, 6 × 3.25 MiB, and a thread),
+    // so b is read into memory; but not beside its plan with its exact page, 5 × 24 MiB and
+    // more. So b drops its bytes, waits until a is staged, and is staged alone from its input.
+    let budget = Limits::discover(Some(480 << 20), Some(4))
+        .unwrap()
+        .memory_budget;
+    assert_eq!(budget, 96 << 20);
+    let mut results = Vec::new();
+    for threads in ["4", "1"] {
+        let (out, staging) = dirs(&fx, &format!("threads{threads}"));
+        let args = [
+            "--compression",
+            "lz4_raw",
+            "--memory-limit",
+            "480MiB",
+            "--threads",
+            threads,
+        ];
+        let mut planned = Vec::new();
+        let m = run(
+            &options(&out, &staging, &args, &inputs),
+            &Stop::new(),
+            &mut |e| {
+                if let Event::Staged(s) = e {
+                    planned.push((s.run, s.planned_memory, s.batch_bytes));
+                }
+            },
+        )
+        .unwrap();
+        planned.sort();
+        assert_eq!(planned.len(), 3, "{planned:?}");
+        assert!(planned[1].1 > budget && planned[1].2 == 0, "{planned:?}");
+        assert!(
+            planned[0].1 < budget && planned[2].1 < budget,
+            "{planned:?}"
+        );
+        assert!(listing(&staging).is_empty());
+        let paths = output_paths(&out, &m);
+        assert_eq!(rows(&paths), rows(&inputs));
+        results.push(
+            paths
+                .iter()
+                .map(|p| std::fs::read(p).unwrap())
+                .collect::<Vec<_>>(),
+        );
+    }
+    assert!(results[0] == results[1], "the outputs differ");
+}
+
+#[test]
 fn page_headers_bound_chunks_too_large_to_bound_by_their_size() {
     let fx = Fixture::new();
     // 2,000 bodies of 4 KiB: an 8 MiB chunk of pages of about 1 MiB.
@@ -663,6 +747,52 @@ fn a_failure_in_pass_1_leaves_nothing_behind() {
     assert_eq!(staged, 1);
     assert!(listing(&out).is_empty(), "{:?}", listing(&out));
     assert!(listing(&staging).is_empty(), "{:?}", listing(&staging));
+}
+
+#[test]
+fn a_corrupt_page_header_is_refused_as_its_run_is_admitted() {
+    let fx = Fixture::new();
+    let inputs = two_runs(&fx);
+    // b's `id` chunk begins with a page header whose first field has an unknown type. Nothing
+    // reads it before pass 1 walks the run's page headers to plan its memory.
+    let b = &inputs[1];
+    let (start, _) = footer(b)
+        .row_group(0)
+        .column(leaf::ID as usize)
+        .byte_range();
+    let mut bytes = std::fs::read(b).unwrap();
+    assert_eq!(
+        bytes[start as usize],
+        (1 << 4) | 5,
+        "the page type's field header"
+    );
+    bytes[start as usize] = (1 << 4) | 15;
+    std::fs::write(b, &bytes).unwrap();
+    let (out, staging) = dirs(&fx, "corrupt");
+    let mut staged = 0;
+    let err = run(
+        &options(&out, &staging, &["--compression", "zstd(3)"], &inputs),
+        &Stop::new(),
+        &mut |e| {
+            if let Event::Staged(_) = e {
+                staged += 1;
+            }
+        },
+    )
+    .unwrap_err();
+    assert_eq!(err.exit_code(), 3, "{err}");
+    let message = err.to_string();
+    assert!(
+        message.contains("row group 0, column `id`")
+            && message.contains(&format!("the page header at offset {start} is corrupt")),
+        "{message}"
+    );
+    assert_eq!(
+        staged, 1,
+        "a was staged before b was admitted, with one thread"
+    );
+    assert!(listing(&out).is_empty() && listing(&staging).is_empty());
+    assert!(std::fs::read(b).unwrap() == bytes, "b changed");
 }
 
 #[test]
