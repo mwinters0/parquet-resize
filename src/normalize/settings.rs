@@ -372,11 +372,12 @@ pub fn codec_memory(codec: Compression, largest_page: u64) -> u64 {
 /// the workspace: the tables, the optimal parser's state (`btopt` and up), the row match
 /// finder's tags (`greedy` to `lazy2` with a window over 16 KiB), long-distance matching's
 /// table (where zstd turns it on by itself: `btopt` and up with a 128 MiB window), and the
-/// sequence store for one block. zstd-safe doesn't expose `ZSTD_estimateCCtxSize_usingCParams`
-/// and the crate forbids `unsafe`; measuring a context instead would allocate and clear its
-/// tables, up to hundreds of MiB at level 22, outside the budget. The unit tests compare this
-/// with contexts zstd sizes itself, at every level, so a zstd that computes otherwise fails
-/// them.
+/// sequence store for one block. What every context holds whatever its parameters is measured
+/// once instead, from the smallest context zstd makes (`zstd::fixed`). zstd-safe doesn't
+/// expose `ZSTD_estimateCCtxSize_usingCParams` and the crate forbids `unsafe`; measuring each
+/// context would allocate and clear its tables, up to hundreds of MiB at level 22, outside the
+/// budget. The unit tests compare this with contexts zstd sizes itself, at every level, so a
+/// zstd that computes otherwise fails them.
 pub fn zstd_context_bytes(level: i32, src: u64) -> u64 {
     zstd::context_bytes(level, src)
 }
@@ -384,6 +385,8 @@ pub fn zstd_context_bytes(level: i32, src: u64) -> u64 {
 mod zstd {
     //! A port of the parts of zstd's `lib/compress/zstd_compress.c` that size a compression
     //! context, for a single-threaded `ZSTD_compress2` with default advanced parameters.
+
+    use std::sync::OnceLock;
 
     /// `ZSTD_strategy`.
     const FAST: u8 = 1;
@@ -502,11 +505,28 @@ mod zstd {
     /// `ZSTD_BLOCKSIZE_MAX`.
     const BLOCK_MAX: u64 = 128 << 10;
 
-    /// What every context holds whatever its parameters: `TMP_WORKSPACE_SIZE` (8,920), the two
-    /// `ZSTD_compressedBlockState_t`, the workspace's alignment slack (128), and the
-    /// `ZSTD_CCtx` itself, which `ZSTD_sizeof_CCtx` counts. The unit tests check it against
-    /// zstd.
-    const FIXED: u64 = 16_552 + 8_920 + 128;
+    /// What every context holds whatever its parameters: `TMP_WORKSPACE_SIZE`, the two
+    /// `ZSTD_compressedBlockState_t`, the workspace's alignment slack, and the `ZSTD_CCtx`
+    /// itself, which `ZSTD_sizeof_CCtx` counts. Their sizes depend on the target and on zstd's
+    /// build (x86-64's context caches a BMI2 flag, and arm64's is 8 bytes larger than
+    /// x86-64's), so they are measured, once: a context at `CALIBRATION_LEVEL` that has
+    /// compressed an empty source, less what [`variable_bytes`] gives for it. That context is
+    /// about 26 KB.
+    pub(super) fn fixed() -> u64 {
+        static FIXED: OnceLock<u64> = OnceLock::new();
+        *FIXED.get_or_init(|| {
+            let mut ctx = zstd_safe::CCtx::create();
+            ctx.set_parameter(zstd_safe::CParameter::CompressionLevel(CALIBRATION_LEVEL))
+                .expect("zstd takes level 1");
+            let mut dst = Vec::with_capacity(zstd_safe::compress_bound(0));
+            ctx.compress2(&mut dst, &[])
+                .expect("zstd compresses an empty source");
+            (ctx.sizeof() as u64).saturating_sub(variable_bytes(CALIBRATION_LEVEL, 0))
+        })
+    }
+
+    /// The level [`fixed`] measures at: the fast strategy, whose tables are the smallest.
+    const CALIBRATION_LEVEL: i32 = 1;
 
     /// The optimal parser's state, `btopt` and up: its frequency tables for match lengths
     /// (53), literal lengths (36), offsets (32) and literals (256) as `u32`, and
@@ -524,6 +544,13 @@ mod zstd {
     }
 
     pub(super) fn context_bytes(level: i32, src: u64) -> u64 {
+        fixed() + variable_bytes(level, src)
+    }
+
+    /// What a context holds for `level` and a source of `src` bytes beyond [`fixed`]: the
+    /// tables, the optimal parser's state, the row match finder's tags, the sequence store and
+    /// long-distance matching's table.
+    fn variable_bytes(level: i32, src: u64) -> u64 {
         // ZSTD_getCParams_internal.
         let class = usize::from(src <= 256 << 10)
             + usize::from(src <= 128 << 10)
@@ -584,7 +611,7 @@ mod zstd {
         } else {
             0
         };
-        FIXED + tables + opt + tags + tokens + ldm_bytes
+        tables + opt + tags + tokens + ldm_bytes
     }
 }
 

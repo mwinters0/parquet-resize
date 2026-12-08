@@ -25,15 +25,15 @@ serde_json = "1.0.157"
 signal-hook = "0.4.6"
 thiserror = "2.0.21"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+# The version `parquet` links: the tool measures the fixed part of a zstd context with it
+# (`normalize::settings`), and unit tests compare the context sizes it computes with zstd's.
+zstd-safe = { version = "=8.4.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 # The same arrow version as `parquet`'s, to compare test outputs.
 arrow-select = { version = "60.2.0", default-features = false }
 proptest = "1.12.0"
 tempfile = "3.27.0"
-# The version `parquet` links: unit tests compare the zstd context sizes the tool computes
-# with the ones zstd gives.
-zstd-safe = { version = "=8.4.0", default-features = false, features = ["std"] }
 
 [lints.rust]
 unsafe_code = "forbid"
