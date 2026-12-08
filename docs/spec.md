@@ -922,8 +922,10 @@ JSON. `plan` and `write` print the same shape. `plan` marks every size it estima
      its archive's byte for byte and runs, tags it `<version>`, `<major>.<minor>` and `latest`,
      and last publishes the draft.
 
-  Nothing is announced before its binaries exist: a pushed tag is a feed entry at once. A
-  release is never repaired in place; a mistake is a new version.
+  Nothing is announced before its binaries exist: a pushed tag is a feed entry at once. The
+  repository has **immutable releases** on: a published release's assets and tag can't
+  change, and GitHub attests each asset (`gh release verify-asset v<version> <file>`). A
+  mistake is a new version.
 - **The workflows hold no logic.** Every step is one line of `release/release.py` (standard
   library Python, ported from pgdt's release scripts), but the one lifting Ubuntu's AppArmor
   restriction for the full-disk tests. `release/test_release.py` holds the workflows to the

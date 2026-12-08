@@ -152,8 +152,9 @@ When an item is settled, delete it here and leave the spec saying what is.
 
 ### Releases
 - **No build provenance or third-party notices**, unlike pgdt (spec "Building and shipping").
-  A release's archives are verified by `SHA256SUMS` alone, plus GitHub's own attestation of
-  each asset if the repository turns on immutable releases. Adding `actions/attest` to the
+  A release's archives are verified by `SHA256SUMS` and GitHub's own attestation of each
+  asset (immutable releases are on), which says the asset is the release's, not which commit
+  or workflow built it. Adding `actions/attest` to the
   draft and image jobs, and a `THIRD-PARTY-NOTICES` from `cargo-about`, are each a small step.
 - **The smoke run checks `--version` only**: there are no committed Parquet fixtures to run the
   binary on, so a release binary that starts but mis-handles data is caught only by the suite,
